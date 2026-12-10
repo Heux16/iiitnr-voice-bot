@@ -1,5 +1,5 @@
 """
-This file IS the integration contract with your teammate's LangChain LLM service.
+This file IS the integration contract with the RAG LLM service.
 Every event the STT server ever sends over the WebSocket is one of these shapes.
 Show your LLM teammate this file first — it's the entire interface they need to code against.
 """

@@ -1,10 +1,20 @@
 # ==============================================================================
-# Server 1: RAG & Web UI Server (Streamlit + Retrieval Pipeline)
+# Server 1: Standalone RAG Agent & Web Server (LangGraph + FastAPI + Streamlit)
 # Recommended Environment: Python 3.11+ (CPU or GPU)
-# Default Port: 8501 (Streamlit Frontend)
+# Default Ports: 8002 (Headless RAG Agent Microservice), 8501 (Optional Streamlit UI)
 # ==============================================================================
 
-# --- Web UI & Dashboard ---
+# --- Headless Microservice & REST / SSE Streaming API ---
+fastapi>=0.115.0
+uvicorn[standard]>=0.28.0
+python-multipart>=0.0.9
+
+# --- LangGraph Agent & Orchestration Engine ---
+langgraph>=1.2.0
+langchain-core>=1.7.0
+langchain-google-genai>=4.0.0
+
+# --- Web UI & Dashboard (Optional Frontend) ---
 streamlit>=1.49.0
 
 # --- LLM & Cloud Embeddings (Gemini 2.5 Flash / text-embedding-004) ---
