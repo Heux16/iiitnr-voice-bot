@@ -25,10 +25,14 @@ class Settings:
     # "tiny.en" / "base.en" / "small.en" / "medium.en" / "large-v3" (use *.en for English-only, it's faster+more accurate)
     ASR_MODEL_SIZE: str = os.getenv("STT_MODEL_SIZE", "large-v3-turbo")
     ASR_DEVICE: str = os.getenv("STT_DEVICE", "cuda")            # "cpu" or "cuda"
-    ASR_COMPUTE_TYPE: str = os.getenv("STT_COMPUTE_TYPE", "float16")  # "int8" (cpu) / "float16" (gpu) / "int8_float16"
+    ASR_COMPUTE_TYPE: str = os.getenv("STT_COMPUTE_TYPE", "int8_float16")  # "int8" (cpu) / "int8_float16" (gpu, lower VRAM & faster) / "float16"
+    ASR_LOCAL_FILES_ONLY: bool = _get_bool("STT_LOCAL_FILES_ONLY", True)
+    ASR_VAD_FILTER: bool = _get_bool("STT_VAD_FILTER", True)     # skipped automatically when client sends vad_trimmed=true
     MMS_DTYPE: str = os.getenv("STT_MMS_DTYPE", "float16")  # float16 reduces CUDA model memory
+    PRELOAD_MMS: bool = _get_bool("STT_PRELOAD_MMS", True)  # preload Chhattisgarhi MMS at startup to avoid 49s first-turn freeze
+    MMS_LOCAL_FILES_ONLY: bool = _get_bool("STT_MMS_LOCAL_FILES_ONLY", True)
     ASR_BEAM_SIZE: int = int(os.getenv("STT_BEAM_SIZE", "1"))    # 1 = greedy (fast, for partials)
-    ASR_FINAL_BEAM_SIZE: int = int(os.getenv("STT_FINAL_BEAM_SIZE", "2"))  # 2 is fast & accurate for large-v3-turbo
+    ASR_FINAL_BEAM_SIZE: int = int(os.getenv("STT_FINAL_BEAM_SIZE", "1"))  # 1 = greedy for low-latency voice turns
     ASR_LANGUAGE: str = os.getenv("STT_LANGUAGE", "auto")
 
     # --- VAD (Silero) ---

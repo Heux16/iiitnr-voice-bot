@@ -115,7 +115,7 @@ class RetrievalConfig:
     fusion_candidates: int = 10
 
     use_hybrid: bool = True
-    use_rerank: bool = True
+    use_rerank: bool = False
     use_query_rewrite: bool = True
 
     # Batasi pencarian ke dokumen tertentu; tuple kosong berarti semua.

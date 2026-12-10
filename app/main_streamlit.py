@@ -39,7 +39,12 @@ from app.config import (
 )
 from app.llm_client import LLMConfigError, call_llm, call_llm_stream, effective_model
 from app.pdf_viewer import render_pdf_viewer, render_source_references
-from app.prompt_builder import build_no_context_response, build_prompt, detect_query_language
+from app.prompt_builder import (
+    build_no_context_response,
+    build_prompt,
+    detect_query_language,
+    resolve_stt_language,
+)
 from app.public_config import (
     app_mode,
     is_operator_mode,
@@ -129,11 +134,19 @@ def fetch_tts_audio(text: str, voice: str = "Female") -> bytes | None:
     return None
 
 
-def transcribe_audio_via_stt(audio_bytes: bytes, language: str = "auto") -> dict:
+def transcribe_audio_via_stt(
+    audio_bytes: bytes,
+    language: str = "auto",
+    vad_trimmed: bool = False,
+) -> dict:
     """Send recorded speech bytes to local GPU STT microservice on port 8001."""
     try:
+        params = {"language": language}
+        if vad_trimmed:
+            params["vad_trimmed"] = "true"
         resp = requests.post(
-            f"http://127.0.0.1:8001/transcribe?language={language}",
+            "http://127.0.0.1:8001/transcribe",
+            params=params,
             data=audio_bytes,
             headers={"Content-Type": "audio/wav"},
             timeout=30,
@@ -1363,6 +1376,17 @@ def render_chat_view(
                 "🇬🇧 English (Whisper)": "en",
             }
             target_lang = lang_code_map[stt_lang_choice]
+            has_completed_user_turn = any(
+                m.get("role") == "user" for m in st.session_state.get("messages", [])
+            )
+            effective_stt_lang = resolve_stt_language(
+                selected_stt_lang=target_lang,
+                assistant_language_lock=current_assistant_lock,
+                active_conversation_language=st.session_state.get("active_conversation_language"),
+                has_completed_user_turn=has_completed_user_turn,
+            )
+            if target_lang == "auto" and effective_stt_lang != "auto":
+                st.caption(f"⚡ Sticky STT language: **{effective_stt_lang.upper()}** (auto-detect skipped)")
 
             auto_stop_enabled = st.toggle(
                 "⚡ Auto-Stop on Silence",
@@ -1403,12 +1427,16 @@ def render_chat_view(
             if st.session_state.get("last_processed_audio_hash") != audio_hash:
                 st.session_state["last_processed_audio_hash"] = audio_hash
                 with st.spinner("🎧 Transcribing speech on GPU..."):
-                    result = transcribe_audio_via_stt(raw_audio, language=target_lang)
+                    result = transcribe_audio_via_stt(
+                        raw_audio,
+                        language=effective_stt_lang,
+                        vad_trimmed=auto_stop_enabled,
+                    )
                     if result and result.get("error"):
                         st.error(f"❌ {result['error']}")
                     elif result and result.get("text"):
                         recognized_text = result["text"].strip()
-                        det_lang = result.get("detected_language", target_lang)
+                        det_lang = result.get("detected_language", effective_stt_lang)
                         inf_ms = result.get("inference_ms", 0)
                         st.session_state["last_audio_debug"] = {
                             "raw_audio": raw_audio,
@@ -1423,7 +1451,9 @@ def render_chat_view(
                         }
                         st.toast(f"🗣️ Transcribed [{det_lang.upper()} in {inf_ms}ms]: {recognized_text}", icon="🎙️")
                         st.session_state["queued_query"] = recognized_text
-                        st.session_state["last_audio_language"] = target_lang if target_lang != "auto" else det_lang
+                        st.session_state["last_audio_language"] = (
+                            effective_stt_lang if effective_stt_lang != "auto" else det_lang
+                        )
                         st.session_state["audio_input_counter"] = mic_counter + 1
                         st.rerun()
                     else:

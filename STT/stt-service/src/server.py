@@ -27,7 +27,7 @@ import soundfile as sf
 import torch
 import torchaudio.transforms as T
 
-from src.asr import get_engine, logprob_to_confidence
+from src.asr import get_engine, is_mms_loaded, logprob_to_confidence, preload_engines
 from src.config import settings
 from src.schemas import ClientControlMessage, EventType, STTEvent
 from src.session import SttSession
@@ -37,15 +37,32 @@ logger = logging.getLogger("stt-server")
 
 _capacity = asyncio.Semaphore(settings.MAX_CONCURRENT_SESSIONS)
 _active_sessions = 0
+_RESAMPLERS: dict[tuple[int, int], T.Resample] = {}
+
+
+def _get_resampler(orig_sr: int, target_sr: int) -> T.Resample:
+    key = (orig_sr, target_sr)
+    resampler = _RESAMPLERS.get(key)
+    if resampler is None:
+        resampler = T.Resample(orig_sr, target_sr)
+        _RESAMPLERS[key] = resampler
+    return resampler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"Loading ASR model '{settings.ASR_MODEL_SIZE}' on {settings.ASR_DEVICE} ({settings.ASR_COMPUTE_TYPE})...")
-    get_engine()  # warm the default singleton
+    t0 = time.monotonic()
+    logger.info(
+        f"Loading ASR model '{settings.ASR_MODEL_SIZE}' on {settings.ASR_DEVICE} ({settings.ASR_COMPUTE_TYPE}, "
+        f"beam={settings.ASR_FINAL_BEAM_SIZE}, preload_mms={settings.PRELOAD_MMS})..."
+    )
+    loaded = preload_engines(preload_mms=settings.PRELOAD_MMS, warmup=True)
     if not settings.API_KEY:
         logger.warning("STT_API_KEY is not set — server will accept unauthenticated connections.")
-    logger.info(f"Model ready. Capacity: {settings.MAX_CONCURRENT_SESSIONS} concurrent calls. Server port: {settings.PORT}.")
+    logger.info(
+        f"Models ready in {(time.monotonic() - t0):.1f}s (whisper={loaded['whisper']}, mms={loaded['mms']}). "
+        f"Capacity: {settings.MAX_CONCURRENT_SESSIONS} concurrent calls. Server port: {settings.PORT}."
+    )
     yield
     logger.info("Shutting down STT server.")
 
@@ -59,6 +76,9 @@ async def health():
         "status": "ok",
         "model": settings.ASR_MODEL_SIZE,
         "device": settings.ASR_DEVICE,
+        "compute_type": settings.ASR_COMPUTE_TYPE,
+        "beam_size": settings.ASR_FINAL_BEAM_SIZE,
+        "mms_preloaded": is_mms_loaded(),
         "active_sessions": _active_sessions,
         "max_sessions": settings.MAX_CONCURRENT_SESSIONS,
         "at_capacity": _active_sessions >= settings.MAX_CONCURRENT_SESSIONS,
@@ -114,7 +134,11 @@ def save_audio_log(
 @app.post("/transcribe")
 async def transcribe_endpoint(
     request: Request,
-    language: str = Query("auto", description="Target language: 'auto', 'hne', 'hi', or 'en'")
+    language: str = Query("auto", description="Target language: 'auto', 'hne', 'hi', or 'en'"),
+    vad_trimmed: bool = Query(
+        False,
+        description="Set true when client-side VAD already trimmed silence (skips redundant server-side Silero VAD)",
+    ),
 ):
     """
     HTTP endpoint to transcribe recorded audio bytes directly.
@@ -143,7 +167,7 @@ async def transcribe_endpoint(
         # 1. Resample to 16,000 Hz FIRST so all downstream processing operates at uniform rate
         if sr != settings.SAMPLE_RATE:
             tensor = torch.from_numpy(data).float()
-            resampler = T.Resample(sr, settings.SAMPLE_RATE)
+            resampler = _get_resampler(sr, settings.SAMPLE_RATE)
             data = resampler(tensor).numpy()
             sr = settings.SAMPLE_RATE
 
@@ -198,13 +222,22 @@ async def transcribe_endpoint(
         proc_b64 = base64.b64encode(proc_wav_bytes).decode("ascii")
 
         engine = get_engine(language)
+        use_server_vad = False if vad_trimmed else settings.ASR_VAD_FILTER
         loop = asyncio.get_running_loop()
         transcript = await loop.run_in_executor(
             None,
-            lambda: engine.transcribe(data, fast=False, language=language)
+            lambda: engine.transcribe(
+                data,
+                fast=False,
+                language=language,
+                vad_filter=use_server_vad,
+            )
         )
 
-        logger.info(f"Transcribed output: text={transcript.text!r}, lang={transcript.detected_language}, ms={transcript.inference_ms:.1f}")
+        logger.info(
+            f"Transcribed output: text={transcript.text!r}, lang={transcript.detected_language}, "
+            f"ms={transcript.inference_ms:.1f}, vad_filter={use_server_vad}"
+        )
 
         # Save audio logs to disk
         log_id, raw_path, proc_path = "", "", ""
@@ -212,6 +245,7 @@ async def transcribe_endpoint(
             meta = {
                 "language_requested": language,
                 "detected_language": transcript.detected_language,
+                "vad_filter_used": use_server_vad,
                 "duration_seconds": round(duration_s, 2),
                 "original_sample_rate": sr_orig,
                 "effective_peak": round(effective_peak, 4),

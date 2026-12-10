@@ -122,6 +122,44 @@ def detect_query_language(
     return session_lang or "english"
 
 
+_SESSION_LANG_TO_STT_CODE = {
+    "english": "en",
+    "en": "en",
+    "hindi": "hi",
+    "hi": "hi",
+    "chhattisgarhi": "hne",
+    "hne": "hne",
+    "cg": "hne",
+}
+
+
+def resolve_stt_language(
+    selected_stt_lang: str,
+    assistant_language_lock: str = "auto",
+    active_conversation_language: Optional[str] = None,
+    has_completed_user_turn: bool = False,
+) -> str:
+    """Resolve the language query param ('en', 'hi', 'hne', or 'auto') for /transcribe.
+
+    Avoids Whisper's ~2.1-2.6s auto-detect pass whenever a language lock is active
+    or a sticky session language has been established after Turn 1.
+    """
+    sel = (selected_stt_lang or "auto").strip().lower()
+    if sel in ("en", "hi", "hne"):
+        return sel
+
+    lock = (assistant_language_lock or "auto").strip().lower()
+    if lock in _SESSION_LANG_TO_STT_CODE:
+        return _SESSION_LANG_TO_STT_CODE[lock]
+
+    if has_completed_user_turn and active_conversation_language:
+        sticky = _SESSION_LANG_TO_STT_CODE.get(active_conversation_language.strip().lower())
+        if sticky:
+            return sticky
+
+    return "auto"
+
+
 # ──────────────────────────────────────────────
 # System Prompts (Multilingual Voice Call Support)
 # ──────────────────────────────────────────────

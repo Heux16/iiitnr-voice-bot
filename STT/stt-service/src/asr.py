@@ -52,13 +52,38 @@ class Transcript:
 
 class ASREngine(ABC):
     @abstractmethod
-    def transcribe(self, audio: np.ndarray, *, fast: bool, language: str | None = None) -> Transcript:
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        *,
+        fast: bool,
+        language: str | None = None,
+        vad_filter: bool | None = None,
+    ) -> Transcript:
         """
         audio: float32 mono PCM at settings.SAMPLE_RATE, values in [-1, 1]
-        fast:  True for partial transcripts (greedy), False for final transcripts (beam search)
+        fast:  True for partial transcripts (greedy), False for final transcripts
         language: Optional language code ('auto', 'hne', 'hi', 'en')
+        vad_filter: Optional override for server-side Silero VAD (False skips redundant VAD when client trimmed silence)
         """
         raise NotImplementedError
+
+    def warmup(self) -> None:
+        """Optional dummy forward pass to pre-compile CUDA kernels at startup."""
+        return None
+
+
+def _trim_silence(audio: np.ndarray, threshold: float = 0.01, pad_sec: float = 0.35) -> np.ndarray:
+    """Fast NumPy leading/trailing silence trim with generous padding (<0.2ms)."""
+    if len(audio) == 0:
+        return audio
+    speech_indices = np.where(np.abs(audio) > threshold)[0]
+    if len(speech_indices) == 0:
+        return audio
+    pad = int(settings.SAMPLE_RATE * pad_sec)
+    start = max(0, int(speech_indices[0]) - pad)
+    end = min(len(audio), int(speech_indices[-1]) + pad)
+    return np.ascontiguousarray(audio[start:end], dtype=np.float32)
 
 
 def normalize_spoken_acronyms(text: str) -> str:
@@ -95,13 +120,55 @@ class FasterWhisperEngine(ASREngine):
             device = "cpu"
             compute_type = "int8"
 
-        self._model = WhisperModel(
-            settings.ASR_MODEL_SIZE,
-            device=device,
-            compute_type=compute_type,
-        )
+        try:
+            self._model = WhisperModel(
+                settings.ASR_MODEL_SIZE,
+                device=device,
+                compute_type=compute_type,
+                local_files_only=settings.ASR_LOCAL_FILES_ONLY,
+            )
+        except Exception as e:
+            if settings.ASR_LOCAL_FILES_ONLY:
+                LOGGER.warning(
+                    "Whisper local_files_only=True failed (%s); falling back to online download",
+                    e,
+                )
+                self._model = WhisperModel(
+                    settings.ASR_MODEL_SIZE,
+                    device=device,
+                    compute_type=compute_type,
+                    local_files_only=False,
+                )
+            else:
+                raise
 
-    def transcribe(self, audio: np.ndarray, *, fast: bool, language: str | None = None) -> Transcript:
+    def warmup(self) -> None:
+        """Compile CTranslate2/CUDA kernels on a tiny dummy clip at startup."""
+        t0 = time.monotonic()
+        dummy = np.zeros(int(settings.SAMPLE_RATE * 0.5), dtype=np.float32)
+        try:
+            segs, _ = self._model.transcribe(
+                dummy,
+                language="en",
+                beam_size=1,
+                temperature=0.0,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                word_timestamps=False,
+            )
+            list(segs)
+            LOGGER.info("Whisper warmup complete in %.0f ms", (time.monotonic() - t0) * 1000)
+        except Exception as e:
+            LOGGER.warning("Whisper warmup skipped: %s", e)
+
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        *,
+        fast: bool,
+        language: str | None = None,
+        vad_filter: bool | None = None,
+    ) -> Transcript:
         t0 = time.monotonic()
         audio = np.ascontiguousarray(audio, dtype=np.float32)
 
@@ -124,35 +191,46 @@ class FasterWhisperEngine(ASREngine):
         else:
             prompt = "IIIT Naya Raipur, ट्रिपल आई टी नया रायपुर, B.Tech, M.Tech, CSE, DSAI, ECE, फीस, स्थित, admissions, hostel."
 
-        beam = settings.ASR_BEAM_SIZE if fast else min(settings.ASR_FINAL_BEAM_SIZE, 2)
+        beam = settings.ASR_BEAM_SIZE if fast else settings.ASR_FINAL_BEAM_SIZE
+        use_vad = (False if fast else settings.ASR_VAD_FILTER) if vad_filter is None else vad_filter
 
-        # 1. Run with lenient VAD filter (threshold=0.18, min_silence=1200ms) so natural conversational pauses don't cut words
-        try:
-            segments, info = self._model.transcribe(
-                audio,
-                language=target_lang,
-                beam_size=beam,
-                temperature=[0.0, 0.2],  # Cap fallback to 0.2: eliminates 25s multi-temp hangs & hallucinations
-                vad_filter=True,
-                vad_parameters=dict(threshold=0.18, min_silence_duration_ms=1200, speech_pad_ms=400),
-                condition_on_previous_text=False,
-                word_timestamps=False,
-                initial_prompt=prompt,
-                hotwords=hotwords,
-                repetition_penalty=1.15,
-                no_repeat_ngram_size=3,
+        # When client VAD already trimmed silence (use_vad=False), apply a sub-millisecond
+        # amplitude edge trim instead of running redundant server-side Silero ONNX VAD.
+        decode_audio = audio if use_vad else _trim_silence(audio, threshold=0.01, pad_sec=0.35)
+
+        transcribe_kwargs = dict(
+            language=target_lang,
+            beam_size=beam,
+            temperature=0.0 if fast else [0.0, 0.2],  # Cap fallback to 0.2: eliminates 25s multi-temp hangs
+            vad_filter=use_vad,
+            condition_on_previous_text=False,
+            word_timestamps=False,
+            initial_prompt=prompt,
+            hotwords=hotwords,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=3,
+        )
+        if use_vad:
+            transcribe_kwargs["vad_parameters"] = dict(
+                threshold=0.18,
+                min_silence_duration_ms=1200,
+                speech_pad_ms=400,
             )
+
+        # 1. Primary decode
+        try:
+            segments, info = self._model.transcribe(decode_audio, **transcribe_kwargs)
             segments = list(segments)
         except Exception as e:
             LOGGER.warning("Whisper transcription exception: %s", e)
             segments, info = [], None
 
-        # 2. Fallback: if VAD returned nothing but the audio has energy, decode with beam 1 at temp 0.0
-        if not segments and np.max(np.abs(audio)) > 0.02:
+        # 2. Fallback: only if server-side VAD returned nothing on non-silent audio, retry without VAD
+        if use_vad and not segments and np.max(np.abs(audio)) > 0.02:
             LOGGER.info("VAD returned 0 segments on non-silent audio; retrying without VAD filter")
             try:
                 segments, info = self._model.transcribe(
-                    audio,
+                    _trim_silence(audio, threshold=0.01, pad_sec=0.35),
                     language=target_lang,
                     beam_size=1,
                     temperature=0.0,
@@ -216,7 +294,7 @@ class ChhattisgarhiMMSEngine(ASREngine):
     Meta MMS (facebook/mms-1b-all) for Chhattisgarhi ('hne').
     Uses Wav2Vec2 CTC with language adapter 'hne'.
     """
-    def __init__(self):
+    def __init__(self, local_files_only: bool | None = None):
         from transformers import Wav2Vec2ForCTC, AutoProcessor
         model_id = "facebook/mms-1b-all"
         self._device = "cuda" if (settings.ASR_DEVICE == "cuda" and torch.cuda.is_available()) else "cpu"
@@ -224,24 +302,71 @@ class ChhattisgarhiMMSEngine(ASREngine):
             raise ValueError("STT_MMS_DTYPE must be float32, float16, or bfloat16")
         self._dtype = getattr(torch, settings.MMS_DTYPE) if self._device == "cuda" else torch.float32
 
-        self._processor = AutoProcessor.from_pretrained(model_id)
-        self._model = Wav2Vec2ForCTC.from_pretrained(model_id, torch_dtype=self._dtype)
-        self._processor.tokenizer.set_target_lang("hne")
-        self._model.load_adapter("hne")
+        use_local = settings.MMS_LOCAL_FILES_ONLY if local_files_only is None else local_files_only
+        t0 = time.monotonic()
+        try:
+            self._processor = AutoProcessor.from_pretrained(model_id, local_files_only=use_local)
+            self._model = Wav2Vec2ForCTC.from_pretrained(
+                model_id,
+                torch_dtype=self._dtype,
+                local_files_only=use_local,
+            )
+            self._processor.tokenizer.set_target_lang("hne")
+            self._model.load_adapter("hne", local_files_only=use_local)
+        except Exception as e:
+            if use_local:
+                LOGGER.warning(
+                    "MMS local_files_only=True failed (%s); falling back to online HuggingFace fetch",
+                    e,
+                )
+                self._processor = AutoProcessor.from_pretrained(model_id, local_files_only=False)
+                self._model = Wav2Vec2ForCTC.from_pretrained(
+                    model_id,
+                    torch_dtype=self._dtype,
+                    local_files_only=False,
+                )
+                self._processor.tokenizer.set_target_lang("hne")
+                self._model.load_adapter("hne", local_files_only=False)
+            else:
+                raise
         self._model.to(self._device).eval()
+        LOGGER.info(
+            "ChhattisgarhiMMSEngine loaded on %s (%s, local_files_only=%s) in %.0f ms",
+            self._device,
+            self._dtype,
+            use_local,
+            (time.monotonic() - t0) * 1000,
+        )
 
-    def transcribe(self, audio: np.ndarray, *, fast: bool, language: str | None = None) -> Transcript:
+    def warmup(self) -> None:
+        """Run a short dummy forward pass so CUDA kernels compile before Turn 1."""
+        t0 = time.monotonic()
+        dummy = np.full(int(settings.SAMPLE_RATE * 0.5), 0.02, dtype=np.float32)
+        try:
+            inputs = self._processor(dummy, sampling_rate=settings.SAMPLE_RATE, return_tensors="pt")
+            inputs = {
+                k: v.to(device=self._device, dtype=self._dtype) if v.is_floating_point()
+                else v.to(self._device) for k, v in inputs.items()
+            }
+            with torch.inference_mode():
+                _ = self._model(**inputs).logits
+            LOGGER.info("MMS warmup complete in %.0f ms", (time.monotonic() - t0) * 1000)
+        except Exception as e:
+            LOGGER.warning("MMS warmup skipped: %s", e)
+
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        *,
+        fast: bool,
+        language: str | None = None,
+        vad_filter: bool | None = None,
+    ) -> Transcript:
         t0 = time.monotonic()
         audio = np.ascontiguousarray(audio, dtype=np.float32)
 
         # Trim leading/trailing silence with generous padding so soft consonants aren't lost
-        abs_audio = np.abs(audio)
-        speech_indices = np.where(abs_audio > 0.01)[0]
-        if len(speech_indices) > 0:
-            pad = int(settings.SAMPLE_RATE * 0.40)  # 400ms padding
-            start = max(0, speech_indices[0] - pad)
-            end = min(len(audio), speech_indices[-1] + pad)
-            audio = audio[start:end]
+        audio = _trim_silence(audio, threshold=0.01, pad_sec=0.40)
 
         if len(audio) < int(settings.SAMPLE_RATE * 0.2):
             return Transcript(text="", avg_logprob=0.0, no_speech_prob=1.0, inference_ms=0.0, detected_language="hne")
@@ -268,6 +393,33 @@ _WHISPER_SINGLETON: FasterWhisperEngine | None = None
 _MMS_SINGLETON: ChhattisgarhiMMSEngine | None = None
 
 
+def is_mms_loaded() -> bool:
+    """Return True when the Chhattisgarhi MMS singleton is already loaded in memory."""
+    return _MMS_SINGLETON is not None
+
+
+def preload_engines(*, preload_mms: bool | None = None, warmup: bool = True) -> dict[str, bool]:
+    """Preload ASR singletons during server startup to eliminate first-turn cold-load freezes."""
+    status = {"whisper": False, "mms": False}
+
+    whisper_engine = get_engine("auto")
+    if warmup:
+        whisper_engine.warmup()
+    status["whisper"] = True
+
+    should_preload_mms = settings.PRELOAD_MMS if preload_mms is None else preload_mms
+    if should_preload_mms:
+        try:
+            mms_engine = get_engine("hne")
+            if warmup:
+                mms_engine.warmup()
+            status["mms"] = True
+        except Exception as e:
+            LOGGER.warning("Failed to preload ChhattisgarhiMMSEngine at startup (will lazy-load on demand): %s", e)
+
+    return status
+
+
 def get_engine(language: str = "auto") -> ASREngine:
     """
     Returns the appropriate engine singleton for the requested language:
@@ -279,7 +431,7 @@ def get_engine(language: str = "auto") -> ASREngine:
 
     if lang == "hne":
         if _MMS_SINGLETON is None:
-            _MMS_SINGLETON = ChhattisgarhiMMSEngine()
+            _MMS_SINGLETON = ChhattisgarhiMMSEngine(local_files_only=settings.MMS_LOCAL_FILES_ONLY)
         return _MMS_SINGLETON
     else:
         if _WHISPER_SINGLETON is None:
