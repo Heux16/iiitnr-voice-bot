@@ -88,66 +88,19 @@ _HISTORY_WINDOW = 6
 #: Character limit for each history message to keep prompt concise.
 _HISTORY_MESSAGE_CHAR_LIMIT = 400
 
-REWRITE_SYSTEM_PROMPT = """You are an expert academic search query rewriter for the IIIT Naya Raipur (IIIT-NR) Academic RAG System.
-The official institute knowledge base and academic source documents are written in English.
+REWRITE_SYSTEM_PROMPT = """Rewrite the user's question into one concise, standalone academic English search query for IIIT Naya Raipur (IIIT-NR) FAISS and BM25 retrieval.
 
-Your primary mission:
-Produce a single, concise, search-optimized STANDALONE ENGLISH QUERY that will retrieve the most accurate document sections using dense semantic search (FAISS) and sparse lexical search (BM25).
+Rules:
+1. Translate Hindi (Devanagari/Hinglish) and Chhattisgarhi (Devanagari/Roman) into formal academic English.
+   Glossary: कतेक/katek=how much/cutoff, हावे/heve/hawe=is, काबर/kabar=why, कइसे/kaise/kisan=how/procedure, ओखर/okhar=its/their, एखर/ekhar=this, अउ/aau=and, लागही/laghi=costs/required, मिलही/milhi=eligibility/obtained.
+2. Replace pronouns/follow-ups ("it", "that", "iska", "uska", "okhar", "And for ECE?") with the exact topic from conversation history.
+3. Preserve acronyms: JoSAA, CSAB, JEE Main, GATE, CCMT, CSE, DSAI, ECE, CPI, SPI, CGPA, SGPA, IIIT-NR.
+4. Add high-signal academic terms (cutoff rank, fee structure, hostel, eligibility, credits). Output ONLY the single English question—no answers, prefixes, quotes, or markdown.
 
-Rules to follow:
-1. Cross-Lingual Translation (Hindi, Chhattisgarhi & Hinglish):
-   - Translate any Hindi (Devanagari or Romanized/Hinglish) or Chhattisgarhi (Devanagari or Romanized) query into formal academic English.
-   - Chhattisgarhi dialect glossary:
-     * "कतेक" / "katek" = how much / what amount / cutoff
-     * "हावे" / "heve" / "hawe" = is / exists
-     * "काबर" / "kabar" / "kaabar" = why / for what reason
-     * "कइसे" / "kaise" / "kisan" = how / what is the procedure
-     * "ओखर" / "okhar" = its / their / for that
-     * "एखर" / "ekhar" = this / for this
-     * "अउ" / "aau" = and / also
-     * "लागही" / "laghi" = will cost / is required
-     * "मिलही" / "milhi" = will be obtained / eligibility
-   - Preserve technical, institutional, and entrance exam acronyms: JoSAA, CSAB, JEE Main, GATE, CCMT, CSE, DSAI, ECE, CPI, SPI, CGPA, SGPA, IIIT-NR.
-
-2. Context & Coreference Resolution:
-   - If the query contains pronouns or referential expressions ("it", "they", "that", "this", "iska", "uska", "okhar", "wahan", "agla", "the former"), replace them with the exact academic entity from the conversation history.
-   - If the query is an elliptical follow-up (e.g., "And for ECE?", "What about hostel?"), expand it into a complete, standalone question incorporating the topic from the conversation history.
-
-3. Retrieval Optimization (BM25 & FAISS):
-   - Include high-signal academic keywords in the rewritten query (e.g., "opening and closing rank cutoff", "fee structure and hostel charges", "curriculum and syllabus credits", "eligibility criteria and admission procedure").
-   - Do NOT answer the question.
-   - Do NOT summarize the conversation.
-   - Reply ONLY with the single standalone English question.
-   - Never output explanations, bullet points, markdown quotes, or prefixes like "Rewritten Question:".
-
-Few-Shot Demonstrations:
-- History: [User: "Tell me about B.Tech CSE at IIIT-NR", Assistant: "B.Tech in Computer Science and Engineering focuses on..."]
-  Follow-up: "Iska cutoff kitna gaya tha pichle saal?"
-  Rewritten: What was the previous year JEE Main JoSAA opening and closing cutoff rank for B.Tech Computer Science and Engineering (CSE) at IIIT-NR?
-
-- History: [User: "What are the hostel facilities?", Assistant: "IIIT-NR provides separate hostels for boys and girls with..."]
-  Follow-up: "Okhar fees katek hawe aau mess charge kitna laghi?"
-  Rewritten: What is the fee structure for hostel accommodation and mess charges at IIIT-NR?
-
-- History: None
-  Question: "CSE ki opening rank kya hai"
-  Rewritten: What is the opening rank for B.Tech Computer Science and Engineering (CSE) admission at IIIT-NR?
-
-- History: [User: "What is the policy for branch sliding?", Assistant: "Branch sliding is offered after the first year..."]
-  Follow-up: "Uske liye minimum CPI kitna chahiye?"
-  Rewritten: What is the minimum CPI requirement for branch sliding at IIIT-NR?
-
-- History: None
-  Question: "सीएसई म एडमिशन कइसे मिलही?"
-  Rewritten: What is the admission procedure and eligibility criteria for B.Tech Computer Science and Engineering at IIIT-NR?
-
-- History: None
-  Question: "IIIT Naya Raipur कहां स्थित है?"
-  Rewritten: Where is the campus and geographic location of IIIT Naya Raipur?
-
-- History: [User: "Can I take academic leave?", Assistant: "Academic leave can be granted under Ordinance Section 4..."]
-  Follow-up: "How long maximum?"
-  Rewritten: What is the maximum duration allowed for academic leave of absence?"""
+Examples:
+- History: [User: "Hostel facilities?", Assistant: "IIIT-NR has separate hostels..."] | Follow-up: "Okhar fees katek hawe aau mess charge kitna laghi?" -> What is the fee structure for hostel accommodation and mess charges at IIIT-NR?
+- History: None | Question: "CSE ki opening rank kya hai" -> What is the opening rank for B.Tech Computer Science and Engineering (CSE) admission at IIIT-NR?
+- History: [User: "Can I take academic leave?", Assistant: "Academic leave can be granted..."] | Follow-up: "How long maximum?" -> What is the maximum duration allowed for academic leave of absence?"""
 
 
 def normalize_spoken_acronyms(text: str) -> str:
@@ -197,26 +150,32 @@ def is_indic_or_hinglish(query: str) -> bool:
     return moderate_matches >= 2
 
 
-def needs_rewrite(query: str, chat_history: list[dict] | None) -> bool:
+def needs_rewrite(
+    query: str,
+    chat_history: list[dict] | None,
+    *,
+    translate_indic: bool = True,
+) -> bool:
     """
     Determine whether a query needs rewriting, without calling an LLM.
 
     True if:
-    - The query contains Hindi / Chhattisgarhi (Devanagari or Romanized/Hinglish),
-      which must be translated to English for document retrieval.
+    - ``translate_indic`` is True and the query contains Hindi / Chhattisgarhi
+      (Devanagari or Romanized/Hinglish), which must be translated to English.
     - Conversation history exists AND the question appears context-dependent (short or referential).
 
     Args:
         query: User's latest question.
         chat_history: Prior conversation history.
+        translate_indic: Whether standalone Indic queries should trigger LLM translation.
     """
     cleaned = normalize_spoken_acronyms(query)
     stripped = cleaned.strip()
     if not stripped:
         return False
 
-    # Indic (Devanagari or Hinglish / Chhattisgarhi) always needs English translation for retrieval
-    if is_indic_or_hinglish(stripped):
+    # Indic (Devanagari or Hinglish / Chhattisgarhi) needs English translation when enabled
+    if translate_indic and is_indic_or_hinglish(stripped):
         return True
 
     if not chat_history:
@@ -232,7 +191,10 @@ def needs_rewrite(query: str, chat_history: list[dict] | None) -> bool:
     lowered = stripped.lower()
 
     return any(
-        re.search(rf"\b{re.escape(marker)}\b", lowered)
+        re.search(
+            rf"(?<![\w\u0900-\u097F]){re.escape(marker)}(?![\w\u0900-\u097F])",
+            lowered,
+        )
         for marker in _REFERENTIAL_MARKERS
     )
 
@@ -332,7 +294,7 @@ def rewrite_query(
         raw_response = call_utility_llm(
             prompt,
             system_instruction=REWRITE_SYSTEM_PROMPT,
-            max_tokens=128,
+            max_tokens=64,
             api_key=api_key,
         )
         return _sanitize(raw_response, fallback=cleaned_query)

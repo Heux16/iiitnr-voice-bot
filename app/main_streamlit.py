@@ -37,7 +37,13 @@ from app.config import (
     UTILITY_MODEL,
     RetrievalConfig,
 )
-from app.llm_client import LLMConfigError, call_llm, call_llm_stream, effective_model
+from app.llm_client import (
+    LLMConfigError,
+    call_llm,
+    call_llm_stream,
+    effective_model,
+    warm_up_client,
+)
 from app.pdf_viewer import render_pdf_viewer, render_source_references
 from app.prompt_builder import (
     build_no_context_response,
@@ -69,6 +75,7 @@ from app.theme import (
 )
 
 LOGGER = logging.getLogger(__name__)
+_HTTP_SESSION = requests.Session()
 
 # ──────────────────────────────────────────────
 # Page Config
@@ -90,6 +97,7 @@ inject_theme()
 
 @st.cache_resource
 def load_retriever() -> tuple[DocumentRetriever | None, str | None]:
+    warm_up_client()
     try:
         retriever = DocumentRetriever()
         return retriever, None
@@ -122,7 +130,7 @@ def load_test_questions() -> list[dict]:
 def fetch_tts_audio(text: str, voice: str = "Female") -> bytes | None:
     """Fetch synthesized speech from local GPU TTS microservice."""
     try:
-        resp = requests.post(
+        resp = _HTTP_SESSION.post(
             "http://127.0.0.1:8000/synthesize",
             json={"text": text, "voice": voice},
             timeout=15,
@@ -144,7 +152,7 @@ def transcribe_audio_via_stt(
         params = {"language": language}
         if vad_trimmed:
             params["vad_trimmed"] = "true"
-        resp = requests.post(
+        resp = _HTTP_SESSION.post(
             "http://127.0.0.1:8001/transcribe",
             params=params,
             data=audio_bytes,
@@ -1295,12 +1303,12 @@ def render_chat_view(
         voice_gender = st.session_state.get("voice_gender", "Female")
 
         try:
-            requests.post(
+            _HTTP_SESSION.post(
                 "http://127.0.0.1:8000/stream_sentence",
                 json={"session_id": greeting_session_id, "text": greeting_text, "voice": voice_gender},
                 timeout=5,
             )
-            res = requests.post(
+            res = _HTTP_SESSION.post(
                 "http://127.0.0.1:8000/stream_finish",
                 json={"session_id": greeting_session_id},
                 timeout=10,
@@ -1602,12 +1610,12 @@ def _handle_query(
 
             if enable_tts and refusal_session_id:
                 try:
-                    requests.post(
+                    _HTTP_SESSION.post(
                         "http://127.0.0.1:8000/stream_sentence",
                         json={"session_id": refusal_session_id, "text": response, "voice": voice_gender},
                         timeout=5,
                     )
-                    res = requests.post(
+                    res = _HTTP_SESSION.post(
                         "http://127.0.0.1:8000/stream_finish",
                         json={"session_id": refusal_session_id},
                         timeout=10,
@@ -1646,14 +1654,16 @@ def _handle_query(
         # Background sentence sender queue to ensure 0ms blocking on LLM token stream
         tts_sentence_queue = queue.Queue()
         tts_sentinel = object()
+        sender_thread: threading.Thread | None = None
 
         def background_tts_sender():
             while True:
                 item = tts_sentence_queue.get()
                 if item is tts_sentinel:
+                    tts_sentence_queue.task_done()
                     break
                 try:
-                    requests.post(
+                    _HTTP_SESSION.post(
                         "http://127.0.0.1:8000/stream_sentence",
                         json={"session_id": session_id, "text": item, "voice": voice_gender},
                         timeout=5,
@@ -1671,6 +1681,8 @@ def _handle_query(
         sentence_buffer = ""
         # Split on sentence endings in Hindi / Chhattisgarhi (Danda ।, ?, !, \n) or English (. followed by space)
         sentence_delimiter = re.compile(r'([।?!\n]|\.\s+)')
+        first_clause_delimiter = re.compile(r'([,:]\s+)')
+        first_tts_chunk_sent = False
 
         try:
             for chunk in call_llm_stream(user_prompt, system_instruction=system_prompt):
@@ -1682,11 +1694,22 @@ def _handle_query(
                 if enable_tts and session_id:
                     sentence_buffer += chunk
                     parts = sentence_delimiter.split(sentence_buffer)
+                    flushed = False
                     if len(parts) > 1:
                         completed_sentence = "".join(parts[:-1]).strip()
                         if completed_sentence and len(completed_sentence.split()) >= 3:
                             tts_sentence_queue.put(completed_sentence)
                             sentence_buffer = parts[-1]
+                            first_tts_chunk_sent = True
+                            flushed = True
+                    if not flushed and not first_tts_chunk_sent:
+                        clause_parts = first_clause_delimiter.split(sentence_buffer, maxsplit=1)
+                        if len(clause_parts) == 3:
+                            leading_clause = (clause_parts[0] + clause_parts[1]).strip()
+                            if len(leading_clause.split()) >= 6:
+                                tts_sentence_queue.put(leading_clause)
+                                sentence_buffer = clause_parts[2]
+                                first_tts_chunk_sent = True
 
             # Flush any remaining sentence buffer
             if enable_tts and session_id and sentence_buffer.strip():
@@ -1699,6 +1722,8 @@ def _handle_query(
 
         if enable_tts and session_id:
             tts_sentence_queue.put(tts_sentinel)
+            if sender_thread is not None:
+                sender_thread.join(timeout=8)
 
         response = full_response
 
@@ -1706,7 +1731,7 @@ def _handle_query(
         audio_data = None
         if enable_tts and session_id:
             try:
-                res = requests.post(
+                res = _HTTP_SESSION.post(
                     "http://127.0.0.1:8000/stream_finish",
                     json={"session_id": session_id},
                     timeout=10,

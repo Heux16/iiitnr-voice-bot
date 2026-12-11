@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,6 +58,8 @@ LEXICAL_RESCUE_DENSE_FLOOR_RATIO = 0.7
 #: Minimum jumlah istilah query yang harus benar-benar cocok agar jalur
 #: leksikal boleh menyelamatkan query. Satu kata yang cocok terlalu lemah.
 LEXICAL_RESCUE_MIN_TERMS = 2
+
+_LEXICAL_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
 
 # ──────────────────────────────────────────────
@@ -440,37 +443,11 @@ class HybridRetriever:
             query, cfg, chat_history, api_key, timings
         )
 
-        # Tahap 2 — pencarian dua jalur.
-        started = time.perf_counter()
-        from app.llm_client import get_query_embedding
-
+        # Tahap 2-4 — pencarian dua jalur (paralel dense + BM25), fusi, dan gate murah.
         allowed = self.allowed_doc_ids(cfg.document_filter)
-
-        query_embedding = get_query_embedding(
-            effective_query,
-            task_type=self.embedding_task_type,
-            api_key=api_key,
+        candidates, gate = self._run_search_and_gate(
+            effective_query, cfg, allowed, api_key, timings
         )
-        dense_hits = self.dense_search(query_embedding, cfg.dense_candidates, allowed)
-        timings["dense_ms"] = (time.perf_counter() - started) * 1000
-
-        started = time.perf_counter()
-        lexical_hits = (
-            self.lexical_search(effective_query, cfg.lexical_candidates, allowed)
-            if cfg.use_hybrid else []
-        )
-        timings["lexical_ms"] = (time.perf_counter() - started) * 1000
-
-        # Tahap 3 — fusi.
-        started = time.perf_counter()
-        candidates = self._fuse(
-            query=effective_query,
-            dense_hits=dense_hits,
-            lexical_hits=lexical_hits,
-            query_embedding=query_embedding,
-            cfg=cfg,
-        )
-        timings["fusion_ms"] = (time.perf_counter() - started) * 1000
 
         outcome = RetrievalOutcome(
             original_query=query,
@@ -481,14 +458,45 @@ class HybridRetriever:
             config=cfg,
         )
 
+        # Adaptive Turn-1 Indic rescue: if cross-lingual Turn-1 search failed the gate
+        # with borderline semantic similarity, fall back to English query translation once.
+        if (
+            (not candidates or not gate.get("passed"))
+            and cfg.use_query_rewrite
+            and cfg.use_crosslingual_turn1
+            and not was_rewritten
+        ):
+            from app.query_rewriter import is_indic_or_hinglish, rewrite_query
+
+            max_dense = float(gate.get("max_dense_score", 0.0))
+            if (
+                is_indic_or_hinglish(effective_query)
+                and max_dense >= cfg.turn1_rewrite_rescue_floor
+            ):
+                started = time.perf_counter()
+                rewritten = rewrite_query(
+                    effective_query, chat_history, api_key=api_key, force=True
+                )
+                timings["rewrite_ms"] = (
+                    timings.get("rewrite_ms", 0.0)
+                    + (time.perf_counter() - started) * 1000
+                )
+                if rewritten.strip() and rewritten.strip() != effective_query.strip():
+                    effective_query = rewritten
+                    was_rewritten = True
+                    candidates, gate = self._run_search_and_gate(
+                        effective_query, cfg, allowed, api_key, timings
+                    )
+                    outcome.effective_query = effective_query
+                    outcome.was_rewritten = True
+                    outcome.candidates = candidates
+
         if not candidates:
             outcome.refused = True
             outcome.refusal_reason = "Tidak ada kandidat chunk yang ditemukan."
             outcome.gate = {"dense_pass": False, "lexical_pass": False}
             return outcome
 
-        # Tahap 4 — gate murah.
-        gate = self._evaluate_gate(candidates, effective_query, cfg)
         outcome.gate = gate
         if not gate["passed"]:
             outcome.refused = True
@@ -540,6 +548,60 @@ class HybridRetriever:
         outcome.contexts = contexts
         return outcome
 
+    def _run_search_and_gate(
+        self,
+        effective_query: str,
+        cfg: RetrievalConfig,
+        allowed: set[int] | None,
+        api_key: str | None,
+        timings: dict[str, float],
+    ) -> tuple[list[RetrievalCandidate], dict]:
+        from app.llm_client import get_query_embedding
+
+        lexical_future = None
+        if cfg.use_hybrid:
+            def _timed_lexical():
+                t0 = time.perf_counter()
+                hits = self.lexical_search(
+                    effective_query, cfg.lexical_candidates, allowed
+                )
+                return hits, (time.perf_counter() - t0) * 1000
+
+            lexical_future = _LEXICAL_EXECUTOR.submit(_timed_lexical)
+
+        started = time.perf_counter()
+        query_embedding = get_query_embedding(
+            effective_query,
+            task_type=self.embedding_task_type,
+            api_key=api_key,
+        )
+        dense_hits = self.dense_search(query_embedding, cfg.dense_candidates, allowed)
+        timings["dense_ms"] = (
+            timings.get("dense_ms", 0.0) + (time.perf_counter() - started) * 1000
+        )
+
+        if lexical_future is not None:
+            lexical_hits, lex_ms = lexical_future.result()
+        else:
+            lexical_hits, lex_ms = [], 0.0
+        timings["lexical_ms"] = timings.get("lexical_ms", 0.0) + lex_ms
+
+        started = time.perf_counter()
+        candidates = self._fuse(
+            query=effective_query,
+            dense_hits=dense_hits,
+            lexical_hits=lexical_hits,
+            query_embedding=query_embedding,
+            cfg=cfg,
+        )
+        timings["fusion_ms"] = (
+            timings.get("fusion_ms", 0.0) + (time.perf_counter() - started) * 1000
+        )
+
+        if not candidates:
+            return [], {"passed": False, "dense_pass": False, "lexical_pass": False}
+        return candidates, self._evaluate_gate(candidates, effective_query, cfg)
+
     def _maybe_rewrite(
         self,
         query: str,
@@ -548,18 +610,28 @@ class HybridRetriever:
         api_key: str | None,
         timings: dict[str, float],
     ) -> tuple[str, bool]:
+        from app.query_rewriter import (
+            needs_rewrite,
+            normalize_spoken_acronyms,
+            rewrite_query,
+        )
+
+        cleaned = normalize_spoken_acronyms(query)
         if not cfg.use_query_rewrite:
-            return query, False
+            return cleaned, False
 
-        from app.query_rewriter import needs_rewrite, rewrite_query
+        has_assistant_history = bool(
+            chat_history and any(m.get("role") == "assistant" for m in chat_history)
+        )
+        translate_indic = not (cfg.use_crosslingual_turn1 and not has_assistant_history)
 
-        if not needs_rewrite(query, chat_history):
-            return query, False
+        if not needs_rewrite(cleaned, chat_history, translate_indic=translate_indic):
+            return cleaned, False
 
         started = time.perf_counter()
-        rewritten = rewrite_query(query, chat_history, api_key=api_key)
+        rewritten = rewrite_query(cleaned, chat_history, api_key=api_key)
         timings["rewrite_ms"] = (time.perf_counter() - started) * 1000
-        return rewritten, rewritten.strip() != query.strip()
+        return rewritten, rewritten.strip() != cleaned.strip()
 
     def _fuse(
         self,

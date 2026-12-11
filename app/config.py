@@ -57,7 +57,7 @@ LLM_MODEL = _read_model_setting("LLM_MODEL", "gemini-3.5-flash-lite")
 UTILITY_MODEL = _read_model_setting("UTILITY_MODEL", "gemini-3.5-flash-lite")
 MODEL_FALLBACKS: dict[str, tuple[str, ...]] = {
     "auto": ("deepseek-v4-flash", "glm-5.3-flash"),
-    "gemini-3.5-flash-lite": ("gemini-3.5-flash", "gemini-2.5-flash"),
+    "gemini-3.5-flash-lite": ("gemini-2.5-flash", "gemini-3.5-flash"),
     "gemini-3.5-flash": ("gemini-3.5-flash-lite", "gemini-2.5-flash"),
     "gemini-2.5-flash": ("gemini-3.5-flash-lite", "gemini-3.5-flash"),
     "deepseek-v4-flash": ("glm-5.3-flash", "gemini-3.5-flash-lite"),
@@ -79,6 +79,12 @@ ANSWER_MAX_TOKENS = 4096
 
 #: Tugas bantu harus deterministik.
 UTILITY_TEMPERATURE = 0.0
+
+#: Minimize thinking overhead for low-latency voice/RAG turns (Gemini 2.5/3.x).
+LLM_LOW_LATENCY_THINKING: bool = (
+    os.environ.get("LLM_LOW_LATENCY_THINKING", "true").strip().lower()
+    not in ("0", "false", "no", "off")
+)
 
 
 # ──────────────────────────────────────────────
@@ -117,6 +123,8 @@ class RetrievalConfig:
     use_hybrid: bool = True
     use_rerank: bool = False
     use_query_rewrite: bool = True
+    use_crosslingual_turn1: bool = True
+    turn1_rewrite_rescue_floor: float = 0.61
 
     # Batasi pencarian ke dokumen tertentu; tuple kosong berarti semua.
     document_filter: tuple[str, ...] = ()

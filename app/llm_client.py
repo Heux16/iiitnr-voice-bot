@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 import time
 from functools import lru_cache
 from typing import Any, Iterator
@@ -58,9 +60,21 @@ _MODEL_UNAVAILABLE_MARKERS = (
     "500", "502", "503", "504", "UNAVAILABLE",
 )
 
+_PERMANENT_MODEL_UNAVAILABLE_MARKERS = (
+    "404", "NOT_FOUND",
+    "MODEL_DISABLED",
+)
+
+_BARE_GREETING_RE = re.compile(
+    r"^(?:hello|hi|hey|namaste|नमस्ते|नमस्कार|जय\s+जोहार)[!.,\s]*$",
+    re.IGNORECASE,
+)
+
 _WORKING_MODEL: dict[str, str] = {}
 _QUERY_EMBEDDING_CACHE: dict[tuple[str, str | None], list[float]] = {}
 _QUERY_EMBEDDING_CACHE_LIMIT = 512
+_WARMUP_LOCK = threading.Lock()
+_WARMED_UP = False
 
 HTTP_TIMEOUT_SECONDS = 120
 
@@ -240,6 +254,11 @@ def _is_model_unavailable(error: Exception) -> bool:
     return any(marker in message for marker in _MODEL_UNAVAILABLE_MARKERS)
 
 
+def _is_permanent_model_unavailable(error: Exception) -> bool:
+    message = str(error).upper()
+    return any(marker in message for marker in _PERMANENT_MODEL_UNAVAILABLE_MARKERS)
+
+
 def model_chain(primary: str) -> list[str]:
     """Urutan model utama dan cadangannya."""
     configured = [primary, *MODEL_FALLBACKS.get(primary, ())]
@@ -321,6 +340,41 @@ def _extract_chat_text(data: dict) -> str:
     return str(content).strip() if content else ""
 
 
+def _is_openai_compatible_model(model: str) -> bool:
+    from app.config import LLM_PROVIDER
+
+    return (
+        LLM_PROVIDER == "openai_compatible"
+        or model in ("auto", "deepseek-v4-flash", "glm-5.3-flash")
+        or model.startswith(("deepseek", "glm", "gpt", "claude"))
+    )
+
+
+def _is_thinking_config_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return "thinking" in message and ("400" in message or "invalid_argument" in message)
+
+
+def _low_latency_thinking_config(model: str) -> types.ThinkingConfig | None:
+    """Return low-latency ThinkingConfig for Gemini 2.5 and 3.x Flash models."""
+    from app import config as _app_config
+
+    if not getattr(_app_config, "LLM_LOW_LATENCY_THINKING", True):
+        return None
+
+    try:
+        if "2.5" in model:
+            return types.ThinkingConfig(thinking_budget=0)
+        if (
+            re.search(r"gemini-3(?:\.[0-5])?-flash", model)
+            or "flash-lite" in model
+        ) and hasattr(types, "ThinkingLevel"):
+            return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+    except Exception:
+        return None
+    return None
+
+
 def _generate_once_gemini(
     prompt: str,
     system_instruction: str,
@@ -342,11 +396,9 @@ def _generate_once_gemini(
     if response_mime_type:
         config_kwargs["response_mime_type"] = response_mime_type
 
-    if "2.5" in model and (temperature == 0.0 or max_tokens < 1000):
-        try:
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-        except Exception:
-            pass
+    thinking_cfg = _low_latency_thinking_config(model)
+    if thinking_cfg is not None:
+        config_kwargs["thinking_config"] = thinking_cfg
 
     cfg = types.GenerateContentConfig(**config_kwargs)
 
@@ -358,6 +410,19 @@ def _generate_once_gemini(
         )
         return (response.text or "").strip()
     except Exception as error:
+        if thinking_cfg is not None and _is_thinking_config_error(error):
+            config_kwargs.pop("thinking_config", None)
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                return (response.text or "").strip()
+            except Exception as retry_error:
+                raise LLMCallError(
+                    f"Google Gemini call failed: {retry_error}"
+                ) from retry_error
         raise LLMCallError(f"Google Gemini call failed: {error}") from error
 
 
@@ -400,13 +465,8 @@ def _generate_once(
     api_key: str | None,
     response_mime_type: str | None = None,
 ) -> str:
-    from app.config import LLM_PROVIDER
     # Jalur OpenAI-compatible untuk backward compatibility dan unit testing
-    if (
-        LLM_PROVIDER == "openai_compatible"
-        or model in ("auto", "deepseek-v4-flash", "glm-5.3-flash")
-        or model.startswith(("deepseek", "glm", "gpt", "claude"))
-    ):
+    if _is_openai_compatible_model(model):
         return _generate_once_openai(
             prompt=prompt,
             system_instruction=system_instruction,
@@ -439,8 +499,11 @@ def _generate(
 ) -> str:
     """Generate dengan fallback model bila provider mengembalikan error model."""
     last_error: Exception | None = None
+    chain = model_chain(model)
+    primary_permanent_failure = False
 
-    for candidate in model_chain(model):
+    for idx, candidate in enumerate(chain):
+        has_fallback = idx < len(chain) - 1
         for attempt in range(4):
             try:
                 text = _generate_once(
@@ -452,17 +515,22 @@ def _generate(
                     api_key=api_key,
                     response_mime_type=response_mime_type,
                 )
-                if candidate != model:
+                if candidate != model and primary_permanent_failure:
                     _WORKING_MODEL[model] = candidate
                 return text
             except Exception as error:
                 last_error = error
+                if candidate == model and _is_permanent_model_unavailable(error):
+                    primary_permanent_failure = True
                 msg = str(error)
                 rate_limited = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower()
-                if rate_limited and attempt < 3:
-                    wait_time = _parse_retry_delay(error)
-                    time.sleep(wait_time)
-                    continue
+                if rate_limited:
+                    if has_fallback:
+                        break
+                    if attempt < 3:
+                        wait_time = _parse_retry_delay(error)
+                        time.sleep(wait_time)
+                        continue
                 if not _is_model_unavailable(error):
                     raise
                 break
@@ -514,55 +582,8 @@ def call_llm_stream(
     model: str = LLM_MODEL,
     api_key: str | None = None,
 ) -> Iterator[str]:
-    """Stream answer tokens from Gemini, with fallback to standard generation if needed."""
-    from app.config import LLM_PROVIDER
-    if (
-        LLM_PROVIDER == "openai_compatible"
-        or model in ("auto", "deepseek-v4-flash", "glm-5.3-flash")
-        or model.startswith(("deepseek", "glm", "gpt", "claude"))
-    ):
-        full_text = call_llm(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            model=model,
-            api_key=api_key,
-        )
-        yield full_text
-        return
-
-    try:
-        client = get_client(api_key)
-        config_kwargs: dict[str, Any] = {
-            "temperature": temperature,
-            "max_output_tokens": max_tokens,
-        }
-        if system_instruction:
-            config_kwargs["system_instruction"] = system_instruction
-
-        if "2.5" in model and (temperature == 0.0 or max_tokens < 1000):
-            try:
-                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-            except Exception:
-                pass
-
-        cfg = types.GenerateContentConfig(**config_kwargs)
-
-        stream = client.models.generate_content_stream(
-            model=model,
-            contents=prompt,
-            config=cfg,
-        )
-        has_content = False
-        for chunk in stream:
-            if chunk.text:
-                has_content = True
-                yield chunk.text
-
-        if not has_content:
-            yield "I apologize, but I could not generate an answer for this question."
-    except Exception as error:
+    """Stream answer tokens from Gemini across the fallback model chain."""
+    if _is_openai_compatible_model(model):
         yield call_llm(
             prompt=prompt,
             system_instruction=system_instruction,
@@ -571,6 +592,117 @@ def call_llm_stream(
             model=model,
             api_key=api_key,
         )
+        return
+
+    client: genai.Client | None = None
+    try:
+        client = get_client(api_key)
+    except Exception:
+        yield call_llm(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            model=model,
+            api_key=api_key,
+        )
+        return
+
+    primary_permanent_failure = False
+    for candidate in model_chain(model):
+        if _is_openai_compatible_model(candidate):
+            yield call_llm(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model=candidate,
+                api_key=api_key,
+            )
+            return
+
+        config_kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+        }
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+
+        thinking_cfg = _low_latency_thinking_config(candidate)
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
+
+        try_next_candidate = False
+        greeting_retried = False
+        while True:
+            cfg = types.GenerateContentConfig(**config_kwargs)
+            initial_buffer: list[str] = []
+            flushed = False
+            try:
+                stream = client.models.generate_content_stream(
+                    model=candidate,
+                    contents=prompt,
+                    config=cfg,
+                )
+                for chunk in stream:
+                    chunk_text = getattr(chunk, "text", None)
+                    if not chunk_text:
+                        continue
+                    if not flushed:
+                        initial_buffer.append(chunk_text)
+                        if len("".join(initial_buffer).strip()) >= 24:
+                            if candidate != model and primary_permanent_failure:
+                                _WORKING_MODEL[model] = candidate
+                            flushed = True
+                            yield "".join(initial_buffer)
+                            initial_buffer.clear()
+                    else:
+                        yield chunk_text
+
+                if flushed:
+                    return
+
+                buffered = "".join(initial_buffer)
+                stripped = buffered.strip()
+                is_bare_greeting = bool(
+                    stripped and max_tokens >= 256 and _BARE_GREETING_RE.match(stripped)
+                )
+                if stripped and not is_bare_greeting:
+                    if candidate != model and primary_permanent_failure:
+                        _WORKING_MODEL[model] = candidate
+                    yield buffered
+                    return
+
+                if not greeting_retried:
+                    greeting_retried = True
+                    continue
+                try_next_candidate = True
+                break
+            except Exception as error:
+                if flushed:
+                    return
+                if (
+                    "thinking_config" in config_kwargs
+                    and _is_thinking_config_error(error)
+                ):
+                    config_kwargs.pop("thinking_config", None)
+                    continue
+                if candidate == model and _is_permanent_model_unavailable(error):
+                    primary_permanent_failure = True
+                try_next_candidate = _is_model_unavailable(error)
+                break
+
+        if not try_next_candidate:
+            break
+
+    yield call_llm(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        model=model,
+        api_key=api_key,
+    )
 
 
 def call_utility_llm(
@@ -612,7 +744,6 @@ def test_connection(api_key: str | None = None) -> bool:
 
 def _parse_retry_delay(error: Exception) -> float:
     """Extract retry delay in seconds from Gemini API error response."""
-    import re
     msg = str(error)
     m = re.search(r"retry\s+in\s+([0-9.]+)\s*s", msg, re.IGNORECASE)
     if m:
@@ -692,6 +823,11 @@ def embed_texts(
     return all_embeddings
 
 
+def _normalize_cache_query(query: str) -> str:
+    """Normalize whitespace and casing for query embedding cache keys."""
+    return " ".join(query.strip().lower().split())
+
+
 def get_query_embedding(
     query: str,
     task_type: str | None = TASK_TYPE_QUERY,
@@ -699,7 +835,7 @@ def get_query_embedding(
     use_cache: bool = True,
 ) -> list[float]:
     """Embedding query Gemini dengan cache proses."""
-    cache_key = (query, task_type)
+    cache_key = (_normalize_cache_query(query), task_type)
     if use_cache and cache_key in _QUERY_EMBEDDING_CACHE:
         return _QUERY_EMBEDDING_CACHE[cache_key]
 
@@ -715,6 +851,32 @@ def get_query_embedding(
         _QUERY_EMBEDDING_CACHE[cache_key] = embeddings[0]
 
     return embeddings[0]
+
+
+def warm_up_client(api_key: str | None = None) -> None:
+    """Best-effort background warmup of Gemini client and TLS connection once per process."""
+    global _WARMED_UP
+    with _WARMUP_LOCK:
+        if _WARMED_UP:
+            return
+        _WARMED_UP = True
+
+    def _run() -> None:
+        try:
+            client = get_client(api_key)
+            client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=[types.Content(parts=[types.Part.from_text(text="warmup")])],
+                config=(
+                    types.EmbedContentConfig(task_type=TASK_TYPE_QUERY)
+                    if TASK_TYPE_QUERY
+                    else None
+                ),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def clear_query_embedding_cache() -> None:

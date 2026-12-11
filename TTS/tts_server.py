@@ -12,9 +12,16 @@ import time
 import json
 import base64
 import asyncio
+from contextlib import nullcontext
+import threading
 from typing import Optional, Dict, List, Tuple, Any
 import numpy as np
 import scipy.io.wavfile as wavfile
+
+try:
+    import torch
+except ImportError:
+    torch = None
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
@@ -46,6 +53,8 @@ app.add_middleware(
 
 tts_engines: Dict[str, StreamingChhattisgarhiTTS] = {}
 audio_cache: Dict[str, bytes] = {}
+_engine_lock = threading.Lock()
+SAMPLE_RATE = 22050
 
 
 # ──────────────────────────────────────────────
@@ -193,14 +202,15 @@ def synthesize_english_sapi(text: str, voice: str = "Female") -> Tuple[Optional[
 
 def get_engine(voice: str = "Female") -> StreamingChhattisgarhiTTS:
     voice_key = "Male" if voice.lower() == "male" else "Female"
-    if voice_key not in tts_engines:
-        print(f"[TTS Server] Initializing {voice_key} voice on GPU (1.25x speed)...")
-        tts_engines[voice_key] = StreamingChhattisgarhiTTS(
-            voice=voice_key,
-            use_cuda=True,
-            length_scale=0.80
-        )
-    return tts_engines[voice_key]
+    with _engine_lock:
+        if voice_key not in tts_engines:
+            print(f"[TTS Server] Initializing {voice_key} voice on GPU (1.25x speed)...")
+            tts_engines[voice_key] = StreamingChhattisgarhiTTS(
+                voice=voice_key,
+                use_cuda=True,
+                length_scale=0.80
+            )
+        return tts_engines[voice_key]
 
 
 # ──────────────────────────────────────────────
@@ -230,7 +240,6 @@ async def session_gpu_worker(session: AudioSession):
     Synthesizes sentences and buffers packets so any WebSocket client (connected
     before, during, or after synthesis) receives the full, ordered audio stream.
     """
-    engine = get_engine(session.voice)
     while True:
         text_item = await session.text_queue.get()
         if text_item is None:
@@ -273,7 +282,10 @@ async def session_gpu_worker(session: AudioSession):
             else:
                 def run_synthesis():
                     t0 = time.time()
-                    wav = engine.synthesizer.tts(text=clean_text)
+                    engine = get_engine(session.voice)
+                    infer_ctx = torch.inference_mode() if torch is not None else nullcontext()
+                    with infer_ctx:
+                        wav = engine.synthesizer.tts(text=clean_text)
                     wav_arr = np.array(wav, dtype=np.float32)
                     dur = len(wav_arr) / engine.sample_rate
 
@@ -344,6 +356,9 @@ async def ws_audio(websocket: WebSocket, session_id: str):
     try:
         sent_index = 0
         while True:
+            # Clear before checking packet_history so a concurrent set() cannot be lost.
+            session.packet_event.clear()
+
             # Deliver any pending packets from history in sequence
             while sent_index < len(session.packet_history):
                 pkt_type, pkt_data = session.packet_history[sent_index]
@@ -357,7 +372,9 @@ async def ws_audio(websocket: WebSocket, session_id: str):
                 print(f"[WebSocket] All packets delivered for session: {session_id}")
                 break
 
-            session.packet_event.clear()
+            if sent_index < len(session.packet_history):
+                continue
+
             try:
                 await asyncio.wait_for(session.packet_event.wait(), timeout=0.2)
             except asyncio.TimeoutError:
@@ -415,15 +432,14 @@ async def stream_finish(req: StreamFinishRequest):
     full_b64 = None
     total_dur = 0.0
     if session.chunks:
-        engine = get_engine(session.voice)
         full_wav = np.concatenate(session.chunks)
-        total_dur = round(len(full_wav) / engine.sample_rate, 2)
+        total_dur = round(len(full_wav) / SAMPLE_RATE, 2)
 
         max_val = np.max(np.abs(full_wav))
         norm_audio = (full_wav / max_val * 32767).astype(np.int16) if max_val > 0 else (full_wav * 32767).astype(np.int16)
 
         buf = io.BytesIO()
-        wavfile.write(buf, engine.sample_rate, norm_audio)
+        wavfile.write(buf, SAMPLE_RATE, norm_audio)
         full_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     # Cleanup session after delay

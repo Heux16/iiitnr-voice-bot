@@ -20,7 +20,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Query, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Request, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 import numpy as np
 import soundfile as sf
@@ -86,26 +86,32 @@ async def health():
     })
 
 
-def save_audio_log(
-    raw_bytes: bytes,
-    processed_data: np.ndarray,
-    sr: int,
-    meta: dict,
-) -> tuple[str, str, str]:
-    """
-    Persist raw audio, processed audio, and diagnostic metadata to disk.
-    Returns (log_id, raw_path, processed_path).
-    """
+def _prepare_audio_log_paths() -> tuple[str, Path, Path, Path]:
+    """Allocate log_id and paths for raw audio, processed audio, and metadata."""
     log_dir = Path(settings.AUDIO_LOG_DIR)
     log_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
     log_id = f"{timestamp}_{uuid.uuid4().hex[:6]}"
+    return (
+        log_id,
+        log_dir / f"{log_id}_raw.wav",
+        log_dir / f"{log_id}_processed.wav",
+        log_dir / f"{log_id}_meta.json",
+    )
 
-    raw_path = log_dir / f"{log_id}_raw.wav"
-    proc_path = log_dir / f"{log_id}_processed.wav"
-    meta_path = log_dir / f"{log_id}_meta.json"
 
+def _write_audio_log_files(
+    log_id: str,
+    raw_path: Path,
+    proc_path: Path,
+    meta_path: Path,
+    raw_bytes: bytes,
+    processed_data: np.ndarray,
+    sr: int,
+    meta: dict,
+) -> None:
+    """Persist raw audio, processed audio, and metadata files to disk."""
     try:
         raw_path.write_bytes(raw_bytes)
     except Exception as e:
@@ -128,12 +134,28 @@ def save_audio_log(
     except Exception as e:
         logger.warning(f"Failed to write meta log: {e}")
 
+
+def save_audio_log(
+    raw_bytes: bytes,
+    processed_data: np.ndarray,
+    sr: int,
+    meta: dict,
+) -> tuple[str, str, str]:
+    """
+    Persist raw audio, processed audio, and diagnostic metadata to disk.
+    Returns (log_id, raw_path, processed_path).
+    """
+    log_id, raw_path, proc_path, meta_path = _prepare_audio_log_paths()
+    _write_audio_log_files(
+        log_id, raw_path, proc_path, meta_path, raw_bytes, processed_data, sr, meta
+    )
     return log_id, str(raw_path), str(proc_path)
 
 
 @app.post("/transcribe")
 async def transcribe_endpoint(
     request: Request,
+    background_tasks: BackgroundTasks,
     language: str = Query("auto", description="Target language: 'auto', 'hne', 'hi', or 'en'"),
     vad_trimmed: bool = Query(
         False,
@@ -239,7 +261,7 @@ async def transcribe_endpoint(
             f"ms={transcript.inference_ms:.1f}, vad_filter={use_server_vad}"
         )
 
-        # Save audio logs to disk
+        # Schedule audio log writes in background so HTTP response returns immediately
         log_id, raw_path, proc_path = "", "", ""
         if settings.AUDIO_LOG_ENABLED:
             meta = {
@@ -253,7 +275,19 @@ async def transcribe_endpoint(
                 "confidence": round(float(logprob_to_confidence(transcript.avg_logprob)), 3),
                 "transcribed_text": transcript.text,
             }
-            log_id, raw_path, proc_path = save_audio_log(audio_bytes, data, settings.SAMPLE_RATE, meta)
+            log_id, raw_p, proc_p, meta_p = _prepare_audio_log_paths()
+            raw_path, proc_path = str(raw_p), str(proc_p)
+            background_tasks.add_task(
+                _write_audio_log_files,
+                log_id,
+                raw_p,
+                proc_p,
+                meta_p,
+                audio_bytes,
+                data,
+                settings.SAMPLE_RATE,
+                meta,
+            )
 
         return JSONResponse({
             "text": transcript.text,
