@@ -442,3 +442,191 @@ def get_engine(language: str = "auto") -> ASREngine:
 def logprob_to_confidence(avg_logprob: float) -> float:
     """Rough mapping of avg_logprob -> a 0..1 'confidence'."""
     return max(0.0, min(1.0, 1.0 + avg_logprob))
+
+
+_CHHATTISGARHI_STRONG_WORDS = frozenset({
+    "कतेक", "काबर", "कइसे", "कइसन", "कइसने", "किसन", "कती", "कनहा", "कोनसे", "कोनहा",
+    "ओखर", "ओखरे", "एखर", "एखरे", "ओमन", "ओमनला", "ओमनके", "एमन", "एमनला", "एमनके",
+    "मोर", "मोला", "हमर", "हमार", "तोर", "तोला", "तुहार", "तोहर", "ओला", "एला",
+    "अउ", "अऊ", "कोती", "बर",
+    "हावे", "हावै", "हवय", "हवै", "लगही", "लागही", "मिलही", "जाही", "आही", "होही", "करही",
+    "रहिथे", "रहिथें", "रहिथन", "पड़ही", "सकही", "नोहे", "नइ", "नइये", "नइखे",
+    "आंव", "हंव", "हंस", "बताव", "बतावा", "बताहू", "करहू", "देखहू",
+    "करबो", "जाबो", "आबो", "देखबो", "बताबो",
+    "जोहार", "संगवारी", "संगवारीमन", "संगी", "ददा", "दाई", "बछर", "रुपिया",
+    "छत्तीसगढ़ी", "छत्तीसगढी", "छतीसगढ़ी", "छतीसगढी",
+})
+
+_CHHATTISGARHI_WEAK_WORDS = frozenset({
+    "म", "मा", "हे", "ला", "ले", "सन", "हव", "आय", "आये", "कोन", "गा",
+})
+
+_CHHATTISGARHI_SUFFIX_EXCLUSIONS = frozenset({
+    "ऑफिस", "आफिस", "फीस", "नोटिस", "पुलिस", "प्रैक्टिस", "सर्विस", "मिस", "लिस्ट", "ब्रिटिश",
+})
+
+_CHHATTISGARHI_STRONG_SUFFIXES = (
+    re.compile(r"[\u0900-\u097F]{2,}(?:हू|बो|हिस|थन|थव|थस|मनला|मनके)$"),
+    re.compile(r"[\u0900-\u097F]{3,}(?:िस|इस)$"),
+)
+
+_CHHATTISGARHI_ROMAN_WORDS = frozenset({
+    "katek", "kabar", "kaabar", "kaisan", "kisan", "hawe", "heve", "haway", "hawai",
+    "laghi", "laaghi", "milhi", "jaahi", "aahi", "hohi", "karhi", "rahithe", "rahithan",
+    "okhar", "ekhar", "oman", "eman", "aau", "sangwari", "sangi", "johar",
+    "bataw", "batawa", "karhu", "dekhhu", "karbo", "jaabo",
+    "chhattisgarhi", "chhatisgarhi", "chattisgarhi",
+})
+
+
+def chhattisgarhi_dialect_score(text: str) -> float:
+    """Score Chhattisgarhi dialect strength without false-triggering on single CTC drops."""
+    if not text:
+        return 0.0
+    tokens = [t.lower() for t in re.findall(r"[\u0900-\u097F]+|[a-zA-Z]+", text)]
+    if not tokens:
+        return 0.0
+
+    score = 0.0
+    has_multiple_tokens = len(tokens) >= 2
+    for tok in dict.fromkeys(tokens):
+        if tok in _CHHATTISGARHI_STRONG_WORDS or tok in _CHHATTISGARHI_ROMAN_WORDS:
+            score += 2.0
+        elif tok not in _CHHATTISGARHI_SUFFIX_EXCLUSIONS and any(
+            pat.search(tok) for pat in _CHHATTISGARHI_STRONG_SUFFIXES
+        ):
+            score += 2.0
+        elif has_multiple_tokens and tok in _CHHATTISGARHI_WEAK_WORDS:
+            score += 0.5
+    return score
+
+
+def is_chhattisgarhi_text(text: str, min_score: float = 2.0) -> bool:
+    """Return True when text meets the minimum Chhattisgarhi dialect score."""
+    return chhattisgarhi_dialect_score(text) >= min_score
+
+
+def transcribe_auto_with_mms_fallback(
+    audio: np.ndarray,
+    *,
+    whisper_engine: ASREngine,
+    mms_engine: ASREngine | None = None,
+    fast: bool = False,
+    vad_filter: bool | None = None,
+    mms_conf_threshold: float | None = None,
+) -> Transcript:
+    """Transcribe in auto mode, probing preloaded Chhattisgarhi MMS when Whisper is uncertain or Indic."""
+    try:
+        whisper_res = whisper_engine.transcribe(
+            audio, fast=fast, language="auto", vad_filter=vad_filter
+        )
+    except TypeError:
+        try:
+            whisper_res = whisper_engine.transcribe(audio, fast=fast, language="auto")
+        except TypeError:
+            whisper_res = whisper_engine.transcribe(audio, fast=fast)
+
+    if (
+        fast
+        or not settings.AUTO_DETECT_CHHATTISGARHI
+        or len(audio) < int(settings.SAMPLE_RATE * 0.2)
+        or float(np.max(np.abs(audio))) < 0.02
+    ):
+        return whisper_res
+
+    conf = logprob_to_confidence(whisper_res.avg_logprob)
+    thresh = (
+        settings.AUTO_MMS_CONFIDENCE_THRESHOLD
+        if mms_conf_threshold is None
+        else mms_conf_threshold
+    )
+    has_devanagari = bool(re.search(r"[\u0900-\u097F]", whisper_res.text or ""))
+    whisper_cg_score = chhattisgarhi_dialect_score(whisper_res.text)
+    should_probe_mms = (
+        (conf < thresh)
+        or has_devanagari
+        or (whisper_res.detected_language == "hi")
+        or (not whisper_res.text)
+        or (whisper_cg_score >= 2.0)
+    )
+    if not should_probe_mms:
+        return whisper_res
+
+    if (
+        whisper_res.no_speech_prob >= settings.NO_SPEECH_PROB_THRESHOLD
+        and not whisper_res.text
+        and len(_trim_silence(audio, threshold=0.01, pad_sec=0.0)) < int(settings.SAMPLE_RATE * 0.35)
+    ):
+        return whisper_res
+
+    mms = mms_engine
+    if mms is None and is_mms_loaded():
+        mms = get_engine("hne")
+    if mms is None:
+        if whisper_cg_score >= 2.0:
+            return Transcript(
+                text=whisper_res.text,
+                avg_logprob=whisper_res.avg_logprob,
+                no_speech_prob=whisper_res.no_speech_prob,
+                inference_ms=whisper_res.inference_ms,
+                detected_language="hne",
+            )
+        return whisper_res
+
+    try:
+        try:
+            mms_res = mms.transcribe(audio, fast=False, language="hne")
+        except TypeError:
+            mms_res = mms.transcribe(audio, fast=False)
+    except Exception as exc:
+        LOGGER.warning("MMS auto-detect fallback failed: %s", exc)
+        return whisper_res
+
+    mms_cg_score = chhattisgarhi_dialect_score(mms_res.text)
+    mms_words = re.findall(r"[\u0900-\u097F]+", mms_res.text or "")
+    if whisper_res.no_speech_prob >= settings.NO_SPEECH_PROB_THRESHOLD and not whisper_res.text:
+        mms_wins = mms_cg_score >= 2.0 and len(mms_words) >= 2
+    else:
+        mms_wins = (
+            (mms_cg_score >= 2.0 and len(mms_words) >= 1)
+            or (whisper_cg_score >= 2.0 and len(mms_words) >= 1)
+            or (conf < thresh and mms_cg_score >= 1.5 and len(mms_words) >= 2)
+        )
+
+    total_ms = whisper_res.inference_ms + mms_res.inference_ms
+    if mms_wins:
+        LOGGER.info(
+            "Auto-detect selected Chhattisgarhi MMS: whisper=(%r, lang=%s, conf=%.2f, cg=%.1f) "
+            "mms=(%r, cg=%.1f, total=%.0fms)",
+            whisper_res.text,
+            whisper_res.detected_language,
+            conf,
+            whisper_cg_score,
+            mms_res.text,
+            mms_cg_score,
+            total_ms,
+        )
+        return Transcript(
+            text=mms_res.text,
+            avg_logprob=-0.10,
+            no_speech_prob=0.0,
+            inference_ms=total_ms,
+            detected_language="hne",
+        )
+
+    if whisper_cg_score >= 2.0:
+        return Transcript(
+            text=whisper_res.text,
+            avg_logprob=whisper_res.avg_logprob,
+            no_speech_prob=whisper_res.no_speech_prob,
+            inference_ms=total_ms,
+            detected_language="hne",
+        )
+
+    return Transcript(
+        text=whisper_res.text,
+        avg_logprob=whisper_res.avg_logprob,
+        no_speech_prob=whisper_res.no_speech_prob,
+        inference_ms=total_ms,
+        detected_language=whisper_res.detected_language,
+    )

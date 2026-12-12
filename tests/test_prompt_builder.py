@@ -134,3 +134,8 @@ def test_session_stickiness_and_reinforcement():
     assert "जय जोहार!" in user_p
 
 
+def test_explicit_language_lock_overrides_devanagari_while_asr_en_falls_back():
+    assert detect_query_language("इंग्लिश में बताओ बीटेक की फीस कितनी है?", hint_lang="english") == "english"
+    assert detect_query_language("बीटेक की फीस कितनी है?", hint_lang="en") == "hindi"
+
+

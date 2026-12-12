@@ -31,6 +31,8 @@ class Settings:
     MMS_DTYPE: str = os.getenv("STT_MMS_DTYPE", "float16")  # float16 reduces CUDA model memory
     PRELOAD_MMS: bool = _get_bool("STT_PRELOAD_MMS", True)  # preload Chhattisgarhi MMS at startup to avoid 49s first-turn freeze
     MMS_LOCAL_FILES_ONLY: bool = _get_bool("STT_MMS_LOCAL_FILES_ONLY", True)
+    AUTO_DETECT_CHHATTISGARHI: bool = _get_bool("STT_AUTO_DETECT_CHHATTISGARHI", True)
+    AUTO_MMS_CONFIDENCE_THRESHOLD: float = float(os.getenv("STT_AUTO_MMS_CONFIDENCE_THRESHOLD", "0.50"))
     ASR_BEAM_SIZE: int = int(os.getenv("STT_BEAM_SIZE", "1"))    # 1 = greedy (fast, for partials)
     ASR_FINAL_BEAM_SIZE: int = int(os.getenv("STT_FINAL_BEAM_SIZE", "1"))  # 1 = greedy for low-latency voice turns
     ASR_LANGUAGE: str = os.getenv("STT_LANGUAGE", "auto")

@@ -1,0 +1,10 @@
+# Phone bridge (runs in the `uajy-rag` env, next to the RAG app).
+# Install:  pip install -r phone_bridge/requirements.txt
+sounddevice>=0.4.6      # audio capture/playback on virtual cables (PortAudio, bundled wheel)
+soundfile>=0.12.1       # WAV read/write for probes and debug recordings
+soxr>=0.4.0             # fast anti-aliased 48 kHz <-> 16 kHz / 22.05 kHz resampling
+numpy>=1.24.0
+pywinauto>=0.6.8        # Windows UI Automation: detect / accept / end Phone Link calls
+PyAudioWPatch>=0.2.12   # WASAPI *loopback* capture (lets us use only ONE virtual cable)
+websockets>=13.0        # STT streaming client
+requests>=2.31.0        # TTS client

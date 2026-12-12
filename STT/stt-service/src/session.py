@@ -28,7 +28,12 @@ from enum import Enum, auto
 
 import numpy as np
 
-from src.asr import get_engine, logprob_to_confidence
+from src.asr import (
+    get_engine,
+    is_mms_loaded,
+    logprob_to_confidence,
+    transcribe_auto_with_mms_fallback,
+)
 from src.config import settings
 from src.prefix_commit import PrefixCommitter
 from src.schemas import STTEvent, EventType
@@ -63,8 +68,9 @@ class SttSession:
     Represents one live caller's STT session.
     """
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, language: str | None = None):
         self.session_id = session_id
+        self._language: str = (language or settings.ASR_LANGUAGE or "auto").strip().lower()
 
         self._vad = SpeechDetector()
         self._state = _State.SILENCE
@@ -91,6 +97,42 @@ class SttSession:
     # -----------------------------------------------------------------------
     # Public API
     # -----------------------------------------------------------------------
+
+    def set_language(self, language: str | None) -> str:
+        """Lock or reset this session's ASR language ('auto', 'hi', 'en', 'hne')."""
+        norm = (language or "auto").strip().lower()
+        if norm not in ("auto", "hi", "en", "hne"):
+            norm = "auto"
+        self._language = norm
+        return self._language
+
+    def _run_asr(self, audio: np.ndarray, *, fast: bool):
+        try:
+            engine = get_engine(self._language)
+        except TypeError:
+            # Backwards compatibility for 0-arg monkeypatched get_engine in unit tests.
+            engine = get_engine()
+        if (
+            not fast
+            and self._language == "auto"
+            and settings.AUTO_DETECT_CHHATTISGARHI
+            and is_mms_loaded()
+        ):
+            try:
+                mms_engine = get_engine("hne")
+            except TypeError:
+                mms_engine = None
+            if mms_engine is not None:
+                return transcribe_auto_with_mms_fallback(
+                    audio,
+                    whisper_engine=engine,
+                    mms_engine=mms_engine,
+                    fast=False,
+                )
+        try:
+            return engine.transcribe(audio, fast=fast, language=self._language)
+        except TypeError:
+            return engine.transcribe(audio, fast=fast)
 
     async def start(self) -> STTEvent:
         """Return a session-started event."""
@@ -372,10 +414,7 @@ class SttSession:
 
         transcript = await loop.run_in_executor(
             _EXECUTOR,
-            lambda: get_engine().transcribe(
-                audio,
-                fast=True,
-            ),
+            lambda: self._run_asr(audio, fast=True),
         )
 
         if not transcript.text:
@@ -466,10 +505,7 @@ class SttSession:
 
         transcript = await loop.run_in_executor(
             _EXECUTOR,
-            lambda: get_engine().transcribe(
-                audio,
-                fast=False,
-            ),
+            lambda: self._run_asr(audio, fast=False),
         )
 
         # ---------------------------------------------------------------
@@ -503,5 +539,6 @@ class SttSession:
             ),
             utterance_id=self._utterance_counter,
             eou_prob=eou_prob,
+            detected_language=getattr(transcript, "detected_language", None),
         )
 

@@ -44,6 +44,8 @@ class STTEvent(BaseModel):
     # --- Semantic EOU (chapter 03 §3.2): the classifier's completion probability
     # at finalisation, when the EOU model was consulted. None = silence-timer path.
     eou_prob: Optional[float] = None
+    # Detected ASR language code (e.g. 'hi', 'en', 'hne') when reported by the engine.
+    detected_language: Optional[str] = None
 
     class Config:
         use_enum_values = True
@@ -55,5 +57,5 @@ class ClientControlMessage(BaseModel):
     binary audio frames. Everything is optional — the server works with sane defaults
     if the client only ever streams raw audio.
     """
-    action: str = Field(..., description="'start' | 'stop' | 'flush'")
+    action: str = Field(..., description="'start' | 'stop' | 'flush' | 'set_language'")
     language: Optional[str] = None

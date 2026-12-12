@@ -27,7 +27,13 @@ import soundfile as sf
 import torch
 import torchaudio.transforms as T
 
-from src.asr import get_engine, is_mms_loaded, logprob_to_confidence, preload_engines
+from src.asr import (
+    get_engine,
+    is_mms_loaded,
+    logprob_to_confidence,
+    preload_engines,
+    transcribe_auto_with_mms_fallback,
+)
 from src.config import settings
 from src.schemas import ClientControlMessage, EventType, STTEvent
 from src.session import SttSession
@@ -246,15 +252,32 @@ async def transcribe_endpoint(
         engine = get_engine(language)
         use_server_vad = False if vad_trimmed else settings.ASR_VAD_FILTER
         loop = asyncio.get_running_loop()
-        transcript = await loop.run_in_executor(
-            None,
-            lambda: engine.transcribe(
-                data,
-                fast=False,
-                language=language,
-                vad_filter=use_server_vad,
+        if (
+            (language or "auto").strip().lower() == "auto"
+            and settings.AUTO_DETECT_CHHATTISGARHI
+            and is_mms_loaded()
+        ):
+            mms_engine = get_engine("hne")
+            transcript = await loop.run_in_executor(
+                None,
+                lambda: transcribe_auto_with_mms_fallback(
+                    data,
+                    whisper_engine=engine,
+                    mms_engine=mms_engine,
+                    fast=False,
+                    vad_filter=use_server_vad,
+                ),
             )
-        )
+        else:
+            transcript = await loop.run_in_executor(
+                None,
+                lambda: engine.transcribe(
+                    data,
+                    fast=False,
+                    language=language,
+                    vad_filter=use_server_vad,
+                ),
+            )
 
         logger.info(
             f"Transcribed output: text={transcript.text!r}, lang={transcript.detected_language}, "
@@ -358,7 +381,10 @@ async def stt_websocket(websocket: WebSocket, session_id: str = None):
                     ctrl = ClientControlMessage.model_validate(json.loads(message["text"]))
                 except Exception:
                     continue
-                if ctrl.action == "stop":
+                if ctrl.action == "set_language" or (ctrl.action == "start" and ctrl.language):
+                    applied = session.set_language(ctrl.language)
+                    logger.info(f"[{session_id}] session STT language locked -> {applied}")
+                elif ctrl.action == "stop":
                     final_event = await session.flush()
                     if final_event:
                         await websocket.send_text(final_event.model_dump_json())

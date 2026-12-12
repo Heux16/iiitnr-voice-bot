@@ -88,9 +88,13 @@ def detect_query_language(
         h = hint_lang.strip().lower()
         if h in ("hne", "chhattisgarhi", "cg"):
             return "chhattisgarhi"
-        if h in ("hi", "hindi"):
+        if h == "hindi":
+            return "hindi"
+        if h == "hi":
             return "chhattisgarhi" if is_chhattisgarhi(query) else "hindi"
-        if h in ("en", "english"):
+        if h == "english":
+            return "english"
+        if h == "en":
             if re.search(r"[\u0900-\u097F]", query):
                 return "chhattisgarhi" if is_chhattisgarhi(query) else "hindi"
             return "english"
