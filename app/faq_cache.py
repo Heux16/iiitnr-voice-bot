@@ -60,6 +60,9 @@ CURATED_FAQS: tuple[CuratedFaqEntry, ...] = (
             "What are the college fees at IIIT Naya Raipur?",
             "How much is B.Tech CSE tuition fee per semester?",
             "College की फीस कितनी है?",
+            "IIIT नया रायपुर में कितनी फीस लगती है?",
+            "कॉलेज की फीस कितनी है?",
+            "कॉलेज के फीस कतेक हावे?",
             "बीटेक की फीस कितनी है?",
             "आईआईआईटी नया रायपुर में बीटेक सीएसई की फीस कितनी लगती है?",
             "बीटेक के फीस कतेक हावे?",
@@ -88,6 +91,7 @@ CURATED_FAQS: tuple[CuratedFaqEntry, ...] = (
         blocked_keywords=(
             "mtech", "m.tech", "एमटेक", "phd", "ph.d", "पीएचडी",
             "guesthouse", "guest house", "गेस्ट हाउस", "cmit", "application", "आवेदन",
+            "vocational", "वोकेशनल", "training", "ट्रेनिंग",
         ),
         required_any_keywords=(
             "fee", "fees", "tuition", "फीस", "शुल्क", "ट्यूशन", "रुपिया", "रुपये", "खर्च",
@@ -192,6 +196,7 @@ CURATED_FAQS: tuple[CuratedFaqEntry, ...] = (
             "What programs and courses are offered at IIIT Naya Raipur?",
             "Which B.Tech, M.Tech, and Ph.D. courses are available?",
             "आईआईआईटी नया रायपुर में कौन-कौन से कोर्स और प्रोग्राम हैं?",
+            "आईआईआईटी नया रायपुर में कौन-कौन सी पढ़ाई उपलब्ध है?",
             "संस्थान में कौन से पाठ्यक्रम उपलब्ध हैं?",
             "आईआईआईटी नया रायपुर म कोन-कोन से कोर्स पढ़ाए जाथे?",
         ),
@@ -215,14 +220,21 @@ CURATED_FAQS: tuple[CuratedFaqEntry, ...] = (
             "fee", "fees", "फीस", "cutoff", "रैंक", "placement", "प्लेसमेंट", "syllabus",
             "dispensary", "डिस्पेंसरी", "hospital", "हॉस्पिटल", "अस्पताल",
             "medical", "मेडिकल", "ambulance", "एंबुलेंस", "hostel", "हॉस्टल",
+            "अलावा", "छोड़के", "extracurricular", "club", "क्लब", "sports", "खेलकूद",
         ),
-        required_any_keywords=("program", "course", "branch", "degree", "कोर्स", "प्रोग्राम", "पाठ्यक्रम", "ब्रांच"),
+        required_any_keywords=(
+            "program", "course", "branch", "degree", "कोर्स", "प्रोग्राम",
+            "पाठ्यक्रम", "ब्रांच", "पढ़ाई", "पढाई",
+        ),
     ),
     CuratedFaqEntry(
         faq_id="campus_location_helpline",
         exemplars=(
             "Where is IIIT Naya Raipur located and what is the helpline number?",
             "What is the campus address and contact number of IIIT Naya Raipur?",
+            "How far is the college campus from Raipur city?",
+            "कॉलेज रायपुर से कितनी दूर है?",
+            "कॉलेज रायपुर ले कतेक दूरिहा हवय?",
             "आईआईआईटी नया रायपुर कहाँ स्थित है और हेल्पलाइन नंबर क्या है?",
             "संस्थान का पता और संपर्क नंबर बताइए?",
             "आईआईआईटी नया रायपुर कहाँ स्थित हे अउ संपर्क नंबर का हावे?",
@@ -252,8 +264,8 @@ CURATED_FAQS: tuple[CuratedFaqEntry, ...] = (
         ),
         required_any_keywords=(
             "location", "located", "address", "helpline", "contact", "station",
-            "airport", "distance", "situated", "कहाँ", "पता", "स्थित",
-            "हेल्पलाइन", "संपर्क", "स्टेशन", "एयरपोर्ट", "दूर", "दूरी",
+            "airport", "distance", "situated", "far", "कहाँ", "पता", "स्थित",
+            "हेल्पलाइन", "संपर्क", "स्टेशन", "एयरपोर्ट", "दूर", "दूरी", "दूरिहा",
         ),
     ),
     CuratedFaqEntry(

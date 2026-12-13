@@ -68,9 +68,14 @@ _LEXICAL_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 _CAMPUS_DOMAIN_HINTS: tuple[str, ...] = (
     "iiit", "b.tech", "m.tech", "phd", "ph.d", "cse", "dsai", "ece",
     "hostel", "mess", "admission", "fee", "fees", "placement", "dispensary",
-    "hospital", "cgpa", "scholarship", "प्रवेश", "एडमिशन", "फॉर्म", "आवेदन",
-    "फीस", "शुल्क", "हॉस्टल", "छात्रावास", "डिस्पेंसरी", "अस्पताल", "हॉस्पिटल",
-    "प्लेसमेंट", "कैंपस", "सीट", "कोटा", "बीटेक", "एमटेक", "पीएचडी", "छात्रवृत्ति",
+    "hospital", "cgpa", "scholarship", "college", "campus", "dean",
+    "faculty", "professor", "club", "sports", "library", "reservation",
+    "quota", "seat", "seats", "course", "courses", "program", "programs",
+    "प्रवेश", "एडमिशन", "फॉर्म", "आवेदन", "फीस", "शुल्क", "हॉस्टल",
+    "छात्रावास", "डिस्पेंसरी", "अस्पताल", "हॉस्पिटल", "प्लेसमेंट", "कैंपस",
+    "सीट", "कोटा", "बीटेक", "एमटेक", "पीएचडी", "छात्रवृत्ति",
+    "नया रायपुर", "कॉलेज", "आरक्षण", "खेलकूद", "पढ़ाई", "पढाई",
+    "सुविधा", "डीन", "डॉक्टर", "प्रोफेसर", "छत्तीसगढ़", "दूरिहा",
 )
 
 
@@ -490,8 +495,9 @@ class HybridRetriever:
             config=cfg,
         )
 
-        # Adaptive Indic rescue: if cross-lingual search failed the gate with borderline
-        # semantic similarity, fall back to English query translation once.
+        # Adaptive rescue: if retrieval failed the gate on a borderline Indic query OR a
+        # campus-domain query (including generic English references like "the college"),
+        # fall back to one LLM rewrite/denoising pass.
         if (
             (not candidates or not gate.get("passed"))
             and cfg.use_query_rewrite
@@ -501,13 +507,13 @@ class HybridRetriever:
             from app.query_rewriter import is_indic_or_hinglish, rewrite_query
 
             max_dense = float(gate.get("max_dense_score", 0.0))
-            if (
+            has_hint = _has_campus_domain_hint(effective_query)
+            english_rescue_floor = max(0.35, cfg.turn1_rewrite_rescue_floor - 0.10)
+            should_rescue = (
                 is_indic_or_hinglish(effective_query)
-                and (
-                    max_dense >= cfg.turn1_rewrite_rescue_floor
-                    or _has_campus_domain_hint(effective_query)
-                )
-            ):
+                and (max_dense >= cfg.turn1_rewrite_rescue_floor or has_hint)
+            ) or (has_hint and max_dense >= english_rescue_floor)
+            if should_rescue:
                 started = time.perf_counter()
                 rewritten = rewrite_query(
                     effective_query, chat_history, api_key=api_key, force=True

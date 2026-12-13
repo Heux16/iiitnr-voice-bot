@@ -91,7 +91,7 @@ There is no minimum cut-off of JEE Main Merit rankings.
 
 ### Will IIIT Naya Raipur admission happen through JoSAA?
 
-Yes w.e.f from 2017. Kindly visit JoSAA website at institute code 420. Admission through JoSAA is for All India Quota ( 35% seats).
+Yes w\.e.f from 2017. Kindly visit JoSAA website at institute code 420. Admission through JoSAA is for All India Quota ( 35% seats).
 
 ### When will online applications for admission begin?
 

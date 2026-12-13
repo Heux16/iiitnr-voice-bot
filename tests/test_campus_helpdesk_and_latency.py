@@ -117,6 +117,15 @@ def test_entity_normalizer_repairs_phonetic_warps_and_faculty():
     assert "फॉर्म भरना" in normalize_query_for_retrieval("प्रवेश, को जिता है कोई फॉम मेरना हो का?")
     assert "फीस कितनी" in normalize_query_for_retrieval("College की फीस के दनी है?")
     assert "IIIT" in normalize_query_for_retrieval("ट्रिपल आईटी नया रायपुर कहाँ है?")
+    assert "IIIT नया रायपुर मे कितने हॉस्टल हैं" == normalize_query_for_retrieval(
+        "रेपलइटी नया राई पूर मे कितने होस्टेल्स हैं"
+    )
+    assert "डॉक्टर Santosh Kumar" in normalize_query_for_retrieval("डौक्टर संतोस कुमार कौन है")
+    assert "छत्तीसगढ़" in normalize_query_for_retrieval("ठस गड़ के बच्चों के लिये कितना अरकयन हे")
+    assert "आरक्षण" in normalize_query_for_retrieval("ठस गड़ के बच्चों के लिये कितना अरकयन हे")
+    assert "छात्रवृत्ति" in normalize_query_for_retrieval("का किया स्कालरसिप अबलेबल है")
+    norm_cg_dist = normalize_query_for_retrieval("पालेज हर, R.A.P.U.R. ले कत्ना दूर है.")
+    assert "कॉलेज" in norm_cg_dist and "रायपुर" in norm_cg_dist and "कतेक" in norm_cg_dist
     assert "हॉस्टल" in normalize_query_for_retrieval("होस्टल की फीस क्या है?")
     assert mentions_faculty_name("दोक्टर संतोष कमारह कौन से विषय पढ़ाते हैं?") is True
     assert mentions_faculty_name("Dr. Abhishek Sharma research area") is True
@@ -134,7 +143,7 @@ def test_faq_cache_hits_and_guards():
                 vecs.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.99, 0.0])  # close to programs axis if unguarded
             elif "application" in tl or "form fee" in tl or "आवेदन" in tl or "एप्लीकेशन" in tl:
                 vecs.append([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-            elif ("b.tech" in tl or "btech" in tl or "बीटेक" in tl or "college" in tl) and ("fee" in tl or "fees" in tl or "फीस" in tl):
+            elif ("b.tech" in tl or "btech" in tl or "बीटेक" in tl or "college" in tl or "कितनी फीस" in tl) and ("fee" in tl or "fees" in tl or "फीस" in tl):
                 vecs.append([0.99, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0])
             elif ("m.tech" in tl or "mtech" in tl or "एमटेक" in tl) and ("fee" in tl or "fees" in tl or "फीस" in tl):
                 vecs.append([0.99, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0])  # semantically close to B.Tech fees; blocked_keywords must stop it
@@ -144,7 +153,7 @@ def test_faq_cache_hits_and_guards():
                 vecs.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
             elif "located" in tl or "address" in tl or "helpline" in tl or "कहाँ" in tl:
                 vecs.append([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-            elif "programs" in tl or "courses" in tl or "कोर्स" in tl or "प्रोग्राम" in tl:
+            elif "programs" in tl or "courses" in tl or "कोर्स" in tl or "प्रोग्राम" in tl or "पढ़ाई" in tl or "पढाई" in tl:
                 vecs.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
             else:
                 vecs.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
@@ -162,6 +171,15 @@ def test_faq_cache_hits_and_guards():
 
     hit_college_fee = cache.lookup("College की फीस कितनी है?", "hindi")
     assert hit_college_fee is not None and hit_college_fee.faq_id == "btech_fees" and "नब्बे हज़ार" in hit_college_fee.answer
+
+    hit_iiit_fee = cache.lookup("IIIT नया रायपुर में कितनी फीस लगती है?", "hindi")
+    assert hit_iiit_fee is not None and hit_iiit_fee.faq_id == "btech_fees"
+
+    hit_padhai = cache.lookup("IIIT नया रायपुर में कौन-कौन सी पढ़ाई उपलब्ध है?", "hindi")
+    assert hit_padhai is not None and hit_padhai.faq_id == "programs_offered"
+
+    non_prog = cache.lookup("पढ़ाई के अलावा कॉलेज में क्या है?", "hindi")
+    assert non_prog is None or non_prog.faq_id != "programs_offered"
 
     hit_hosp = cache.lookup("IIIT-Naya Raipur के सबसे पासवल हॉस्पिटल का क्या नाम है?", "hindi")
     assert hit_hosp is not None and hit_hosp.faq_id == "medical_facilities"
@@ -277,6 +295,22 @@ def test_retrieval_skips_turn2_indic_rewrite_and_calibrates_e5_threshold(monkeyp
     assert len(rewrite_calls) == 1
     assert out_ref.was_rewritten is True
     assert "Dr. Santosh Kumar at IIIT Naya Raipur" in out_ref.effective_query
+
+    # 4) Generic English campus query below dense threshold triggers adaptive rescue rewrite
+    rewrite_calls.clear()
+    monkeypatch.setattr(
+        "app.query_rewriter.rewrite_query",
+        lambda q, h, **kw: rewrite_calls.append(q) or "Where is IIIT Naya Raipur campus located?",
+    )
+    monkeypatch.setattr(
+        llm_client,
+        "get_query_embedding",
+        lambda q, **kw: [0.75, 0.0, 0.661] if "IIIT Naya Raipur" in q else [0.42, 0.0, 0.908],
+    )
+    out_en_rescue = retriever.retrieve("How far is the college campus from the main city?", chat_history=None)
+    assert len(rewrite_calls) == 1
+    assert out_en_rescue.was_rewritten is True
+    assert out_en_rescue.refused is False
 
 
 def test_helpdesk_store_and_operator_dashboard(tmp_path):

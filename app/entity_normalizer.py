@@ -18,7 +18,10 @@ _DEV_POST = r"(?=$|[\s,।?!.\"'()\-])"
 
 # Canonical English name -> known Devanagari / phone-STT phonetic spellings
 _BUILTIN_FACULTY_VARIANTS: dict[str, tuple[str, ...]] = {
-    "Santosh Kumar": ("संतोष कुमार", "सन्तोष कुमार", "संतोष कमारह", "संतोष कुमारह", "संतोष कमार"),
+    "Santosh Kumar": (
+        "संतोष कुमार", "सन्तोष कुमार", "संतोष कमारह", "संतोष कुमारह",
+        "संतोष कमार", "संतोस कुमार", "संतोस कमार",
+    ),
     "Abhishek Sharma": ("अभिषेक शर्मा", "अभिशेक शर्मा"),
     "Anurag Singh": ("अनुराग सिंह", "अनुराग सिंघ"),
     "Vinay Kumar": ("विनय कुमार", "विनय कमार"),
@@ -60,7 +63,7 @@ _FACULTY_STOP_WORDS = frozenset({
 })
 
 _TITLE_RE = re.compile(
-    rf"{_DEV_PRE}(डॉक्टर|डॉ\.?|डाक्टर|दोक्टर|Dr\.?|प्रोफेसर|Prof\.?){_DEV_POST}\s+([^\n?।!,]+)",
+    rf"{_DEV_PRE}(डॉक्टर|डॉ\.?|डाक्टर|दोक्टर|डौक्टर|Dr\.?|प्रोफेसर|Prof\.?){_DEV_POST}\s+([^\n?।!,]+)",
     re.IGNORECASE,
 )
 
@@ -70,21 +73,43 @@ _PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bIIIT[-\s]*NR\b", re.IGNORECASE), "IIIT Naya Raipur"),
     (
         re.compile(
-            r"(?:प्रिबल|ट्रिपल|ट्रिपिल|त्रिपल|Triple)\s*(?:I\s*I\s*T|I\s*T|आई\s*आई\s*टी|आई\s*टी|eye\s*tea|I\.T\.)",
+            r"(?:अन\s*)?(?:प्रिबल|ट्रिपल|ट्रिपिल|त्रिपल|रेपल|रिबल|Triple)\s*"
+            r"(?:I\s*I\s*T|I\s*T|आई\s*आई\s*टी|आई\s*टी|ाईटी|ईटी|इटी|eye\s*tea|I\.T\.)",
             re.IGNORECASE,
         ),
         "IIIT",
     ),
     (re.compile(r"आई\s*आई\s*आई\s*टी"), "IIIT"),
-    (re.compile(rf"{_DEV_PRE}(?:दोक्टर|डाक्टर|डक्टर|डाॅक्टर){_DEV_POST}"), "डॉक्टर"),
+    (re.compile(rf"{_DEV_PRE}(?:आय\s*ई\s*टी|आय\s*आई\s*टी){_DEV_POST}"), "IIIT"),
+    (re.compile(r"नयाराय\s*पूरमिं"), "नया रायपुर में"),
+    (
+        re.compile(
+            r"(?:नया\s*राई\s*पूर|नयारईपूर|नयाराय\s*पुर|नयाराय\s*पूर|नारय\s*पुर|नया\s*रापुर)"
+        ),
+        "नया रायपुर",
+    ),
+    (re.compile(r"\bR\.?A\.?P\.?U\.?R\.?\b", re.IGNORECASE), "रायपुर"),
+    (re.compile(rf"{_DEV_PRE}(?:रापू|रैपोर){_DEV_POST}"), "रायपुर"),
+    (re.compile(rf"{_DEV_PRE}(?:दोक्टर|डाक्टर|डक्टर|डाॅक्टर|डौक्टर){_DEV_POST}"), "डॉक्टर"),
+    (re.compile(rf"{_DEV_PRE}संतोस{_DEV_POST}"), "संतोष"),
     (re.compile(rf"{_DEV_PRE}(?:कमारह|कुमारह|कुमारा){_DEV_POST}"), "कुमार"),
+    (re.compile(rf"{_DEV_PRE}(?:पालेज|कलेझ|कालज|कालेज){_DEV_POST}"), "कॉलेज"),
+    (re.compile(r"कितनी\s+फीस\s+जाति\s+ह(?:ै|े)?"), "कितनी फीस लगती है"),
+    (re.compile(r"फीस\s+जाति\s+ह(?:ै|े)?"), "फीस लगती है"),
+    (re.compile(r"फेस\s+करता\s+ह(?:ै|े)?"), "फीस कितनी है"),
     (re.compile(r"फीस\s+के\s+(?:दनी|तनी)"), "फीस कितनी"),
     (re.compile(rf"{_DEV_PRE}फीस\s+(?:कितनि|केतनी){_DEV_POST}"), "फीस कितनी"),
-    (re.compile(rf"{_DEV_PRE}(?:होस्टल|हास्टल|हॉस्टेल){_DEV_POST}"), "हॉस्टल"),
+    (re.compile(rf"{_DEV_PRE}(?:होस्टेल्स|हॉस्टेल्स|होस्टल|हास्टल|हॉस्टेल){_DEV_POST}"), "हॉस्टल"),
     (re.compile(rf"{_DEV_PRE}इस्थित{_DEV_POST}"), "स्थित"),
     (re.compile(rf"{_DEV_PRE}फॉम{_DEV_POST}"), "फॉर्म"),
     (re.compile(r"फॉर्म\s+मेरना"), "फॉर्म भरना"),
-    (re.compile(rf"{_DEV_PRE}(?:स्कालरशिप|छात्रवृति){_DEV_POST}"), "छात्रवृत्ति"),
+    (re.compile(rf"{_DEV_PRE}(?:स्कालरसिप|स्कॉलरसिप|स्कालरशिप|छात्रवृति){_DEV_POST}"), "छात्रवृत्ति"),
+    (re.compile(rf"{_DEV_PRE}(?:रीजरवेसन|रिजरवेसन|रिजर्वेशन|अरकयन|आरछन){_DEV_POST}"), "आरक्षण"),
+    (re.compile(rf"{_DEV_PRE}परवेस{_DEV_POST}"), "प्रवेश"),
+    (re.compile(r"(?:खेलकुद|खेल\s+कुदकर|खेल\s+कुद)"), "खेलकूद"),
+    (re.compile(r"ठस\s*गड़"), "छत्तीसगढ़"),
+    (re.compile(rf"{_DEV_PRE}(?:कत्ना|कतक){_DEV_POST}"), "कतेक"),
+    (re.compile(r"टीन\s+अकाडेमिक्स"), "डीन एकेडमिक्स"),
     (re.compile(rf"{_DEV_PRE}(?:बी\s*टेक|बी\.?\s*टेक){_DEV_POST}"), "B.Tech"),
     (re.compile(rf"{_DEV_PRE}(?:एम\s*टेक|एम\.?\s*टेक){_DEV_POST}"), "M.Tech"),
     (re.compile(rf"{_DEV_PRE}(?:पी\s*एच\s*डी|पी\.?\s*एच\.?\s*डी\.?){_DEV_POST}"), "Ph.D."),

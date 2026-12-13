@@ -96,6 +96,7 @@ Rules:
 2. Replace pronouns/follow-ups ("it", "that", "iska", "uska", "okhar", "And for ECE?") with the exact topic from conversation history.
 3. Preserve acronyms: JoSAA, CSAB, JEE Main, GATE, CCMT, CSE, DSAI, ECE, CPI, SPI, CGPA, SGPA, IIIT-NR.
 4. Add high-signal academic terms (cutoff rank, fee structure, hostel, eligibility, credits). Output ONLY the single English question—no answers, prefixes, quotes, or markdown.
+5. Treat generic references ("the college", "campus", noisy phonetic Devanagari ASR) as IIIT Naya Raipur (IIIT-NR). Denoise phonetic typos (e.g. "कलेझ रापू ले कतक दूरिहा" -> "How far is IIIT Naya Raipur campus from Raipur city?"). Map generic college fee questions to B.Tech tuition, hostel, and mess fee structure (not vocational training).
 
 Examples:
 - History: [User: "Hostel facilities?", Assistant: "IIIT-NR has separate hostels..."] | Follow-up: "Okhar fees katek hawe aau mess charge kitna laghi?" -> What is the fee structure for hostel accommodation and mess charges at IIIT-NR?
