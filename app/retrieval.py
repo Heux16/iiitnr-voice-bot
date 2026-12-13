@@ -45,9 +45,13 @@ import numpy as np
 from app.config import (
     DEFAULT_RETRIEVAL_CONFIG,
     INDEX_DIR,
+    LOCAL_DENSE_THRESHOLD,
+    LOCAL_TURN1_RESCUE_FLOOR,
     RetrievalConfig,
 )
+from app.entity_normalizer import normalize_query_for_retrieval
 from app.lexical_index import LexicalIndex
+from app.local_embedder import is_local_embedding_model
 from app.text_utils import content_tokens
 
 #: Sebuah kandidat yang hanya ditemukan lewat BM25 tetap harus lolos ambang
@@ -60,6 +64,20 @@ LEXICAL_RESCUE_DENSE_FLOOR_RATIO = 0.7
 LEXICAL_RESCUE_MIN_TERMS = 2
 
 _LEXICAL_EXECUTOR = ThreadPoolExecutor(max_workers=2)
+
+_CAMPUS_DOMAIN_HINTS: tuple[str, ...] = (
+    "iiit", "b.tech", "m.tech", "phd", "ph.d", "cse", "dsai", "ece",
+    "hostel", "mess", "admission", "fee", "fees", "placement", "dispensary",
+    "hospital", "cgpa", "scholarship", "प्रवेश", "एडमिशन", "फॉर्म", "आवेदन",
+    "फीस", "शुल्क", "हॉस्टल", "छात्रावास", "डिस्पेंसरी", "अस्पताल", "हॉस्पिटल",
+    "प्लेसमेंट", "कैंपस", "सीट", "कोटा", "बीटेक", "एमटेक", "पीएचडी", "छात्रवृत्ति",
+)
+
+
+def _has_campus_domain_hint(query: str) -> bool:
+    """Return True when the query explicitly names a campus or academic domain term."""
+    lower = (query or "").lower()
+    return any(hint in lower for hint in _CAMPUS_DOMAIN_HINTS)
 
 
 # ──────────────────────────────────────────────
@@ -415,6 +433,20 @@ class HybridRetriever:
 
     # ── Pipeline lengkap ───────────────────────
 
+    def _effective_config(self, cfg: RetrievalConfig) -> RetrievalConfig:
+        """Auto-calibrate dense thresholds when querying a local BGE-M3 / E5 index."""
+        embed_meta = self.index_info.get("embedding") if isinstance(self.index_info, dict) else None
+        model_name = embed_meta.get("model") if isinstance(embed_meta, dict) else None
+        if (
+            is_local_embedding_model(model_name)
+            and cfg.dense_threshold == DEFAULT_RETRIEVAL_CONFIG.dense_threshold
+        ):
+            return cfg.with_overrides(
+                dense_threshold=LOCAL_DENSE_THRESHOLD,
+                turn1_rewrite_rescue_floor=LOCAL_TURN1_RESCUE_FLOOR,
+            )
+        return cfg
+
     def retrieve(
         self,
         query: str,
@@ -435,10 +467,10 @@ class HybridRetriever:
             `RetrievalOutcome` berisi konteks terpilih, seluruh kandidat
             beserta skornya, status penolakan, dan waktu tiap tahap.
         """
-        cfg = config or self.config
+        cfg = self._effective_config(config or self.config)
         timings: dict[str, float] = {}
 
-        # Tahap 1 — query rewriting.
+        # Tahap 1 — query rewriting (with phonetic/entity normalization applied before search).
         effective_query, was_rewritten = self._maybe_rewrite(
             query, cfg, chat_history, api_key, timings
         )
@@ -458,12 +490,12 @@ class HybridRetriever:
             config=cfg,
         )
 
-        # Adaptive Turn-1 Indic rescue: if cross-lingual Turn-1 search failed the gate
-        # with borderline semantic similarity, fall back to English query translation once.
+        # Adaptive Indic rescue: if cross-lingual search failed the gate with borderline
+        # semantic similarity, fall back to English query translation once.
         if (
             (not candidates or not gate.get("passed"))
             and cfg.use_query_rewrite
-            and cfg.use_crosslingual_turn1
+            and (cfg.use_crosslingual_turn1 or cfg.use_crosslingual_multiturn)
             and not was_rewritten
         ):
             from app.query_rewriter import is_indic_or_hinglish, rewrite_query
@@ -471,7 +503,10 @@ class HybridRetriever:
             max_dense = float(gate.get("max_dense_score", 0.0))
             if (
                 is_indic_or_hinglish(effective_query)
-                and max_dense >= cfg.turn1_rewrite_rescue_floor
+                and (
+                    max_dense >= cfg.turn1_rewrite_rescue_floor
+                    or _has_campus_domain_hint(effective_query)
+                )
             ):
                 started = time.perf_counter()
                 rewritten = rewrite_query(
@@ -481,6 +516,7 @@ class HybridRetriever:
                     timings.get("rewrite_ms", 0.0)
                     + (time.perf_counter() - started) * 1000
                 )
+                rewritten = normalize_query_for_retrieval(rewritten)
                 if rewritten.strip() and rewritten.strip() != effective_query.strip():
                     effective_query = rewritten
                     was_rewritten = True
@@ -616,14 +652,18 @@ class HybridRetriever:
             rewrite_query,
         )
 
-        cleaned = normalize_spoken_acronyms(query)
+        cleaned = normalize_query_for_retrieval(normalize_spoken_acronyms(query))
         if not cfg.use_query_rewrite:
             return cleaned, False
 
         has_assistant_history = bool(
             chat_history and any(m.get("role") == "assistant" for m in chat_history)
         )
-        translate_indic = not (cfg.use_crosslingual_turn1 and not has_assistant_history)
+        skip_indic = (
+            (cfg.use_crosslingual_turn1 and not has_assistant_history)
+            or (cfg.use_crosslingual_multiturn and has_assistant_history)
+        )
+        translate_indic = not skip_indic
 
         if not needs_rewrite(cleaned, chat_history, translate_indic=translate_indic):
             return cleaned, False
@@ -631,6 +671,7 @@ class HybridRetriever:
         started = time.perf_counter()
         rewritten = rewrite_query(cleaned, chat_history, api_key=api_key)
         timings["rewrite_ms"] = (time.perf_counter() - started) * 1000
+        rewritten = normalize_query_for_retrieval(rewritten)
         return rewritten, rewritten.strip() != cleaned.strip()
 
     def _fuse(

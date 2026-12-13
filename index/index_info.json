@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-11-08T20:00:45+00:00",
+  "built_at": "2026-12-12T18:42:04+00:00",
   "source_documents": [
     {
       "name": "academic_calendar_2026.md",
@@ -1199,9 +1199,10 @@
     }
   ],
   "embedding": {
-    "model": "gemini-embedding-2",
+    "provider": "local",
+    "model": "BAAI/bge-m3",
     "task_type": "RETRIEVAL_DOCUMENT",
-    "dimension": 3072,
+    "dimension": 1024,
     "includes_heading_path": true
   },
   "embedding_task_type": "RETRIEVAL_DOCUMENT",

@@ -34,6 +34,7 @@ from app.config import (
     DEFAULT_RETRIEVAL_CONFIG,
     EMBEDDING_MODEL,
     LLM_MODEL,
+    PROJECT_ROOT,
     UTILITY_MODEL,
     RetrievalConfig,
 )
@@ -44,6 +45,7 @@ from app.llm_client import (
     effective_model,
     warm_up_client,
 )
+from app.operator_dashboard import render_phone_operator_dashboard
 from app.pdf_viewer import render_pdf_viewer, render_source_references
 from app.prompt_builder import (
     build_no_context_response,
@@ -2066,7 +2068,7 @@ def _operator_main_legacy() -> None:
         nav_label("Navigation")
         page = st.radio(
             "Navigation",
-            ["Q&A Chat", "Document Explorer", "Evaluation", "About"],
+            ["Q&A Chat", "📞 Phone Monitor & Tickets", "Document Explorer", "Evaluation", "About"],
             label_visibility="collapsed",
         )
 
@@ -2163,6 +2165,11 @@ def _operator_main_legacy() -> None:
 
     if page == "Q&A Chat":
         render_chat_view(retriever, config, operator_mode=True)
+    elif page == "📞 Phone Monitor & Tickets":
+        render_phone_operator_dashboard(
+            PROJECT_ROOT / "logs" / "phone_calls",
+            PROJECT_ROOT / "logs" / "helpdesk.db",
+        )
     elif page == "Document Explorer":
         render_document_explorer(retriever)
     elif page == "Evaluation":

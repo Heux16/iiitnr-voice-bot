@@ -35,6 +35,7 @@ from src.asr import (
     transcribe_auto_with_mms_fallback,
 )
 from src.config import settings
+from src.embedder import get_embedder, is_embedder_loaded, preload_embedder
 from src.schemas import ClientControlMessage, EventType, STTEvent
 from src.session import SttSession
 
@@ -63,10 +64,17 @@ async def lifespan(app: FastAPI):
         f"beam={settings.ASR_FINAL_BEAM_SIZE}, preload_mms={settings.PRELOAD_MMS})..."
     )
     loaded = preload_engines(preload_mms=settings.PRELOAD_MMS, warmup=True)
+    embedder_ready = False
+    if settings.PRELOAD_EMBEDDER:
+        try:
+            embedder_ready = preload_embedder(warmup=True)
+        except Exception as exc:
+            logger.warning(f"Failed to preload local embedder '{settings.EMBED_MODEL_NAME}': {exc}")
     if not settings.API_KEY:
         logger.warning("STT_API_KEY is not set — server will accept unauthenticated connections.")
     logger.info(
-        f"Models ready in {(time.monotonic() - t0):.1f}s (whisper={loaded['whisper']}, mms={loaded['mms']}). "
+        f"Models ready in {(time.monotonic() - t0):.1f}s "
+        f"(whisper={loaded['whisper']}, mms={loaded['mms']}, embedder={embedder_ready}). "
         f"Capacity: {settings.MAX_CONCURRENT_SESSIONS} concurrent calls. Server port: {settings.PORT}."
     )
     yield
@@ -85,6 +93,8 @@ async def health():
         "compute_type": settings.ASR_COMPUTE_TYPE,
         "beam_size": settings.ASR_FINAL_BEAM_SIZE,
         "mms_preloaded": is_mms_loaded(),
+        "embedder_preloaded": is_embedder_loaded(),
+        "embed_model": settings.EMBED_MODEL_NAME,
         "active_sessions": _active_sessions,
         "max_sessions": settings.MAX_CONCURRENT_SESSIONS,
         "at_capacity": _active_sessions >= settings.MAX_CONCURRENT_SESSIONS,
@@ -326,6 +336,49 @@ async def transcribe_endpoint(
         })
     except Exception as e:
         logger.error(f"Transcription error: {e}", exc_info=True)
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/embed")
+async def embed_endpoint(request: Request):
+    """Compute normalized local embeddings for a batch of texts."""
+    t0 = time.perf_counter()
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload"}, status_code=400)
+
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+
+    texts = payload.get("texts")
+    if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
+        return JSONResponse(
+            {"error": "'texts' must be a non-empty list of strings"},
+            status_code=400,
+        )
+
+    task_type = str(payload.get("task_type", "query"))
+    try:
+        batch_size = max(1, int(payload.get("batch_size", 64)))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "'batch_size' must be an integer"}, status_code=400)
+
+    try:
+        embedder = get_embedder()
+        loop = asyncio.get_running_loop()
+        vectors = await loop.run_in_executor(
+            None,
+            lambda: embedder.embed(texts, task_type=task_type, batch_size=batch_size),
+        )
+        return JSONResponse({
+            "embeddings": vectors.tolist(),
+            "dimension": int(vectors.shape[1]),
+            "model": embedder.model_name,
+            "inference_ms": round((time.perf_counter() - t0) * 1000, 2),
+        })
+    except Exception as e:
+        logger.error(f"Embedding error: {e}", exc_info=True)
         return JSONResponse({"error": str(e)}, status_code=500)
 
 

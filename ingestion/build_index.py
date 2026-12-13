@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from app.config import (
     CHUNK_SIZE,
     DATA_DIR,
     EMBEDDING_MODEL,
+    EMBEDDING_PROVIDER,
     INDEX_DIR,
     INGESTION_PIPELINE_VERSION,
     MIN_CHUNK_SIZE,
@@ -158,6 +160,7 @@ def build_index_info(
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source_documents": documents,
         "embedding": {
+            "provider": EMBEDDING_PROVIDER,
             "model": EMBEDDING_MODEL,
             "task_type": task_type,
             "dimension": embedding_dimension,
@@ -321,14 +324,17 @@ def run_ingestion(
         return
 
     # Embedded text includes heading path for better semantic retrieval
-    print(f"\n🧮 Embedding {len(chunks)} chunks via Gemini Embedding 2...")
+    print(f"\n🧮 Embedding {len(chunks)} chunks via {EMBEDDING_PROVIDER} ({EMBEDDING_MODEL})...")
     import hashlib
     import pickle
     import time
     from app.config import EMBED_BATCH_DELAY, EMBED_BATCH_SIZE
     from app.llm_client import TASK_TYPE_DOCUMENT, embed_texts
 
-    cache_path = index_dir / "embedding_cache.pkl"
+    safe_model_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", EMBEDDING_MODEL)
+    cache_path = index_dir / f"embedding_cache_{safe_model_tag}.pkl"
+    batch_size = 32 if EMBEDDING_PROVIDER == "local" else EMBED_BATCH_SIZE
+    batch_delay = 0.0 if EMBEDDING_PROVIDER == "local" else EMBED_BATCH_DELAY
     cache: dict[str, list[float]] = {}
     if cache_path.exists():
         try:
@@ -343,14 +349,14 @@ def run_ingestion(
 
     if missing_indices:
         print(f"📦 {len(chunks) - len(missing_indices)} chunks already cached on disk.")
-        print(f"🚀 Embedding remaining {len(missing_indices)} chunks in batches of {EMBED_BATCH_SIZE}...")
+        print(f"🚀 Embedding remaining {len(missing_indices)} chunks in batches of {batch_size}...")
         missing_texts = [chunks[i].embed_text for i in missing_indices]
-        total_batches = (len(missing_texts) - 1) // EMBED_BATCH_SIZE + 1
+        total_batches = (len(missing_texts) - 1) // batch_size + 1
 
-        for b_idx in range(0, len(missing_texts), EMBED_BATCH_SIZE):
-            batch_texts = missing_texts[b_idx:b_idx + EMBED_BATCH_SIZE]
+        for b_idx in range(0, len(missing_texts), batch_size):
+            batch_texts = missing_texts[b_idx:b_idx + batch_size]
             batch_hashes = [hashes[missing_indices[b_idx + j]] for j in range(len(batch_texts))]
-            batch_num = b_idx // EMBED_BATCH_SIZE + 1
+            batch_num = b_idx // batch_size + 1
             print(f"\n   --- Batch {batch_num}/{total_batches} ({len(batch_texts)} chunks) ---", flush=True)
 
             batch_vectors = embed_texts(
@@ -371,9 +377,9 @@ def run_ingestion(
                 pickle.dump(cache, f)
             temp_cache.replace(cache_path)
 
-            if batch_num < total_batches and EMBED_BATCH_DELAY > 0:
-                print(f"   ⏳ Waiting {EMBED_BATCH_DELAY:.0f}s before next batch to respect rate limits...", flush=True)
-                time.sleep(EMBED_BATCH_DELAY)
+            if batch_num < total_batches and batch_delay > 0:
+                print(f"   ⏳ Waiting {batch_delay:.0f}s before next batch to respect rate limits...", flush=True)
+                time.sleep(batch_delay)
     else:
         print(f"⚡ All {len(chunks)} chunks retrieved instantly from cache!")
 
@@ -468,13 +474,14 @@ def main() -> None:
     if not args.dry_run:
         _confirm_overwrite(INDEX_DIR, assume_yes=args.yes)
 
-        from app.llm_client import LLMConfigError, resolve_api_key
+        if EMBEDDING_PROVIDER != "local":
+            from app.llm_client import LLMConfigError, resolve_api_key
 
-        try:
-            resolve_api_key(args.api_key)
-        except LLMConfigError as e:
-            print(f"❌ {e}")
-            sys.exit(1)
+            try:
+                resolve_api_key(args.api_key)
+            except LLMConfigError as e:
+                print(f"❌ {e}")
+                sys.exit(1)
 
     run_ingestion(doc_paths, api_key=args.api_key, dry_run=args.dry_run)
 

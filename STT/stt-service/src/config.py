@@ -33,6 +33,13 @@ class Settings:
     MMS_LOCAL_FILES_ONLY: bool = _get_bool("STT_MMS_LOCAL_FILES_ONLY", True)
     AUTO_DETECT_CHHATTISGARHI: bool = _get_bool("STT_AUTO_DETECT_CHHATTISGARHI", True)
     AUTO_MMS_CONFIDENCE_THRESHOLD: float = float(os.getenv("STT_AUTO_MMS_CONFIDENCE_THRESHOLD", "0.50"))
+    EMBED_MODEL_NAME: str = os.getenv("STT_EMBED_MODEL", "BAAI/bge-m3")
+    EMBED_DEVICE: str = os.getenv("STT_EMBED_DEVICE", "cpu")
+    PRELOAD_EMBEDDER: bool = _get_bool("STT_PRELOAD_EMBEDDER", True)
+    EMBED_LOCAL_FILES_ONLY: bool = _get_bool("STT_EMBED_LOCAL_FILES_ONLY", True)
+    EMBED_CPU_INT8: bool = _get_bool("STT_EMBED_CPU_INT8", True)
+    EMBED_CPU_THREADS: int = int(os.getenv("STT_EMBED_CPU_THREADS", "6"))
+    EMBED_QUERY_MAX_LENGTH: int = int(os.getenv("STT_EMBED_QUERY_MAX_LENGTH", "128"))
     ASR_BEAM_SIZE: int = int(os.getenv("STT_BEAM_SIZE", "1"))    # 1 = greedy (fast, for partials)
     ASR_FINAL_BEAM_SIZE: int = int(os.getenv("STT_FINAL_BEAM_SIZE", "1"))  # 1 = greedy for low-latency voice turns
     ASR_LANGUAGE: str = os.getenv("STT_LANGUAGE", "auto")
@@ -43,8 +50,8 @@ class Settings:
 
     # --- Endpointing (turn-taking logic) ---
     # How long of continuous silence before we consider the utterance "done" and emit a final transcript.
-    # 1400ms allows conversational pauses ("I want to know... [pause] ...CSE opening rank") without cutting the user off.
-    END_OF_SPEECH_SILENCE_MS: int = int(os.getenv("STT_EOS_SILENCE_MS", "1400"))
+    # 850ms trims turn-taking dead air without cutting natural mid-sentence pauses.
+    END_OF_SPEECH_SILENCE_MS: int = int(os.getenv("STT_EOS_SILENCE_MS", "850"))
     # Safety cap: force-finalize if someone talks for this long without pausing (avoid unbounded buffers).
     MAX_UTTERANCE_MS: int = int(os.getenv("STT_MAX_UTTERANCE_MS", "25000"))
     # How often (ms) to emit a partial transcript while the user is still speaking.
@@ -79,11 +86,11 @@ class Settings:
     EOU_THRESHOLD: float = float(os.getenv("STT_EOU_THRESHOLD", "0.5"))
     # Short silence floor before EOU is even consulted (ms). Replaces the role of
     # a single END_OF_SPEECH_SILENCE_MS as the *minimum* hold.
-    EOU_MIN_SILENCE_MS: int = int(os.getenv("STT_EOU_MIN_SILENCE_MS", "600"))
+    EOU_MIN_SILENCE_MS: int = int(os.getenv("STT_EOU_MIN_SILENCE_MS", "300"))
     # Safety cap (ms): finalise on this much silence regardless of the model. With
     # EOU off this is the effective endpoint, so it defaults to the legacy value.
     EOU_MAX_SILENCE_MS: int = int(
-        os.getenv("STT_EOU_MAX_SILENCE_MS", os.getenv("STT_EOS_SILENCE_MS", "1400"))
+        os.getenv("STT_EOU_MAX_SILENCE_MS", os.getenv("STT_EOS_SILENCE_MS", "850"))
     )
 
     # --- Domain vocabulary biasing ---

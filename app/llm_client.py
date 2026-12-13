@@ -769,9 +769,24 @@ def embed_texts(
     max_retries: int = EMBED_MAX_RETRIES,
     progress: bool = False,
 ) -> list[list[float]]:
-    """Embed texts using Google Gemini Embedding model."""
+    """Embed texts using configured local E5 or Google Gemini embedding provider."""
     if not texts:
         return []
+
+    from app import config as _app_config
+
+    if getattr(_app_config, "EMBEDDING_PROVIDER", "gemini") == "local":
+        from app.local_embedder import embed_texts_local
+
+        try:
+            local_bs = 32 if batch_size == EMBED_BATCH_SIZE else batch_size
+            return embed_texts_local(
+                texts,
+                task_type=task_type or TASK_TYPE_DOCUMENT,
+                batch_size=local_bs,
+            )
+        except Exception as error:
+            raise LLMCallError(f"Local embedding failed: {error}") from error
 
     client = get_client(api_key)
 
@@ -862,6 +877,15 @@ def warm_up_client(api_key: str | None = None) -> None:
         _WARMED_UP = True
 
     def _run() -> None:
+        from app import config as _app_config
+
+        if getattr(_app_config, "EMBEDDING_PROVIDER", "gemini") == "local":
+            try:
+                get_query_embedding("warmup", use_cache=False)
+            except Exception:
+                pass
+            return
+
         try:
             client = get_client(api_key)
             client.models.embed_content(

@@ -38,11 +38,11 @@ _REFERENTIAL_MARKERS = (
     "aur", "aur bhi", "aur batao", "dusra", "agla", "pichla",
     "phir", "fir", "usme", "isme", "unme", "inme", "isse", "usse",
     # Chhattisgarhi referential markers
-    "okhar", "ekhar", "oman", "eman", "tahar", "hamar", "aau", "baare",
+    "okhar", "ekhar", "oman", "eman", "tahar", "hamar", "aau",
     # Devanagari referential markers
     "इसका", "इसकी", "इसके", "उसका", "उसकी", "उसके", "इनका", "उनकी", "उनके",
     "यह", "वह", "ये", "वो", "वहाँ", "यहाँ", "और", "भी", "दूसरा", "अगला", "पिछला",
-    "फिर", "उसमें", "इसमें", "ओखर", "एखर", "ओमन", "एमन", "अउ", "बारे",
+    "फिर", "उसमें", "इसमें", "ओखर", "एखर", "ओमन", "एमन", "अउ",
     # Upstream Indonesian markers (retained for backward compatibility)
     "itu", "tersebut", "tadi", "sebelumnya", "yang mana", "kalau",
     "bagaimana dengan", "gimana dengan", "terus", "lalu", "kemudian",

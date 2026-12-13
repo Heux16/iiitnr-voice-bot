@@ -27,6 +27,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
+from app.helpdesk_store import HelpdeskStore
 from app.prompt_builder import detect_query_language, is_chhattisgarhi
 from app.voice_pipeline import VoicePipeline, VoiceTurnStats
 from phone_bridge.config import BridgeConfig
@@ -197,6 +198,35 @@ def detect_language_switch_request(text: str) -> tuple[str | None, bool]:
     return best_lang, len(rem_tokens) < 2
 
 
+_ESCALATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:talk|speak|connect(?:\s+me)?|transfer(?:\s+me|\s+the\s+call)?|forward|put\s+me\s+through)\s+"
+        r"(?:to|with)\s+(?:a\s+|an\s+|the\s+)?(?:(?:academic|admissions?|admin)\s+)?"
+        r"(?:human|real\s+person|person|agent|counselor|counsellor|officer|staff|someone|office)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:human\s+(?:agent|support|help|representative)|real\s+person|call\s*back|callback|"
+        r"(?:request|log|schedule)\s+(?:a\s+)?(?:call\s*back|callback|human))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:अधिकारी|स्टाफ|इंसान|किसी\s+व्यक्ति|काउंसलर|कार्यालय|ऑफिस|एडमिन|साहब)\s*"
+        rf"(?:से|को|ले|म|में)\s*(?:बात|गोठ|कनेक्ट|ट्रांसफर|मिला|कॉल|संपर्क)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:कॉल\s*बैक|कॉलबैक|वापस\s*कॉल|कॉल\s*करवा)", re.IGNORECASE),
+)
+
+
+def detect_escalation_request(text: str) -> bool:
+    """Return True when the caller explicitly asks for a human counselor or callback."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return any(pat.search(cleaned) for pat in _ESCALATION_PATTERNS)
+
+
 def is_goodbye_utterance(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned or "?" in cleaned or "क्या" in cleaned or len(cleaned.split()) > 6:
@@ -234,6 +264,7 @@ class CallController:
         *,
         stt_factory: Callable[[str], SttStreamClient] | None = None,
         on_request_hangup: Callable[[], None] | None = None,
+        helpdesk_store: HelpdeskStore | None = None,
     ) -> None:
         self._cfg = config
         self._pipeline = pipeline
@@ -246,6 +277,7 @@ class CallController:
             )
         )
         self._on_request_hangup = on_request_hangup
+        self._helpdesk_store = helpdesk_store or HelpdeskStore(self._cfg.helpdesk_db_path)
 
         self.state: CallState = CallState.ENDED
         self._history: list[dict[str, str]] = []
@@ -261,7 +293,16 @@ class CallController:
         self._active_turn_task: asyncio.Task | None = None
         self._active_cancel_event: threading.Event | None = None
         self._log_path: Path | None = None
+        self._wav_path: Path | None = None
         self._call_id: str = ""
+        self._caller_label: str = ""
+        self._call_started_iso: str = ""
+        self._consecutive_refusals: int = 0
+        self._topics: list[str] = []
+        self._refused_queries: list[str] = []
+        self._escalated: bool = False
+        self._faq_hits: int = 0
+        self._first_audio_samples: list[float] = []
 
     def _log_record(self, record: dict) -> None:
         if self._log_path is None:
@@ -330,6 +371,38 @@ class CallController:
         if self._active_stt is not None:
             await self._active_stt.set_language("auto")
         LOGGER.info("[%s] Unlocked STT language (was=%s): %s", self._call_id, prev, reason)
+
+    def _escalation_reply_for(self, language: str) -> str:
+        return {
+            "english": self._cfg.escalation_reply_english,
+            "chhattisgarhi": self._cfg.escalation_reply_chhattisgarhi,
+        }.get(language, self._cfg.escalation_reply_hindi)
+
+    def _record_escalation_ticket(self, *, language: str, reason: str, query: str) -> int | None:
+        try:
+            ticket_id = self._helpdesk_store.create_ticket(
+                call_id=self._call_id,
+                caller_label=self._caller_label,
+                language=language,
+                reason=reason,
+                unresolved_query=query,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("[%s] Failed creating helpdesk ticket: %s", self._call_id, exc)
+            ticket_id = None
+        self._escalated = True
+        self._log_record(
+            {
+                "event": "escalation_ticket",
+                "call_id": self._call_id,
+                "ticket_id": ticket_id,
+                "reason": reason,
+                "language": language,
+                "query": query,
+                "ts": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+        return ticket_id
 
     async def _run_turn(
         self,
@@ -430,6 +503,30 @@ class CallController:
                     self._history.append({"role": "assistant", "content": stats.full_text})
                     self._history = self._history[-10:]
                     self._session_lang = self._locked_language or stats.detected_language
+                self._topics.append(transcript)
+                if stats.faq_cache_hit:
+                    self._faq_hits += 1
+                if first_audio_ms is not None:
+                    self._first_audio_samples.append(first_audio_ms)
+                if stats.refused:
+                    self._consecutive_refusals += 1
+                    self._refused_queries.append(transcript)
+                    if (
+                        self._cfg.auto_escalate_refusal_streak > 0
+                        and self._consecutive_refusals >= self._cfg.auto_escalate_refusal_streak
+                        and not self._escalated
+                    ):
+                        esc_lang = self._locked_language or stats.detected_language
+                        self._record_escalation_ticket(
+                            language=esc_lang,
+                            reason="repeated_refusal",
+                            query="; ".join(self._refused_queries[-self._cfg.auto_escalate_refusal_streak :]),
+                        )
+                        self.state = CallState.SPEAKING
+                        await self._speak_fixed(self._escalation_reply_for(esc_lang), allow_barge_in=True)
+                        await self._player.wait_until_drained(timeout=15.0)
+                else:
+                    self._consecutive_refusals = 0
         except asyncio.CancelledError:
             cancel_event.set()
             self._player.stop_now()
@@ -454,6 +551,7 @@ class CallController:
                     "language_locked": self._locked_language,
                     "stt_confidence": stt_confidence,
                     "asr_lang": asr_lang_hint,
+                    "faq_cache_hit": stats.faq_cache_hit,
                     "refused": stats.refused,
                     "cancelled": stats.cancelled or cancel_event.is_set(),
                     "filler_played": filler_played,
@@ -486,26 +584,35 @@ class CallController:
     ) -> None:
         """Run the complete conversation until the caller hangs up, says bye, or times out."""
         self._call_id = call_id
+        self._caller_label = caller_label
         self._history = []
         self._session_lang = None
         self._locked_language = None
         self._reprompt_count = 0
         self._low_conf_streak = 0
         self._turn_counter = 0
+        self._consecutive_refusals = 0
+        self._topics = []
+        self._refused_queries = []
+        self._escalated = False
+        self._faq_hits = 0
+        self._first_audio_samples = []
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._cfg.log_dir.mkdir(parents=True, exist_ok=True)
         self._log_path = self._cfg.log_dir / f"{stamp}_{call_id}.jsonl"
         wav_path = self._cfg.log_dir / f"{stamp}_{call_id}_caller.wav"
+        self._wav_path = wav_path
 
         call_start = time.monotonic()
         self._last_activity_ts = call_start
+        self._call_started_iso = datetime.now().isoformat(timespec="seconds")
         self._log_record(
             {
                 "event": "call_start",
                 "call_id": call_id,
                 "caller": caller_label,
-                "ts": datetime.now().isoformat(timespec="seconds"),
+                "ts": self._call_started_iso,
             }
         )
 
@@ -687,6 +794,26 @@ class CallController:
                         self._last_activity_ts = time.monotonic()
                         return
 
+                    if detect_escalation_request(text):
+                        if self._active_turn_task is not None and not self._active_turn_task.done():
+                            self._cancel_active_turn("caller escalation request")
+                        esc_lang = self._locked_language or detect_query_language(
+                            text, hint_lang=ev.detected_language, session_lang=self._session_lang
+                        )
+                        self._topics.append(text)
+                        self._record_escalation_ticket(
+                            language=esc_lang,
+                            reason="caller_requested_human",
+                            query=text,
+                        )
+                        self.state = CallState.SPEAKING
+                        await self._speak_fixed(self._escalation_reply_for(esc_lang), allow_barge_in=True)
+                        await self._player.wait_until_drained(timeout=15.0)
+                        if self.state == CallState.SPEAKING:
+                            self.state = CallState.LISTENING
+                        self._last_activity_ts = time.monotonic()
+                        return
+
                     if (
                         self._locked_language in ("hindi", "english")
                         and (ev.detected_language == "hne" or is_chhattisgarhi(text))
@@ -790,13 +917,40 @@ class CallController:
             self._active_stt = None
             self._capture.stop_recording()
             duration_s = round(time.monotonic() - call_start, 2)
+            ended_iso = datetime.now().isoformat(timespec="seconds")
+            primary_lang = self._locked_language or self._session_lang or self._cfg.default_language
+            avg_fa = (
+                round(sum(self._first_audio_samples) / len(self._first_audio_samples), 1)
+                if self._first_audio_samples
+                else None
+            )
+            try:
+                self._helpdesk_store.save_call_summary(
+                    call_id=call_id,
+                    caller_label=caller_label,
+                    started_at=self._call_started_iso or ended_iso,
+                    ended_at=ended_iso,
+                    duration_s=duration_s,
+                    turns=self._turn_counter,
+                    primary_language=primary_lang,
+                    locked_language=self._locked_language,
+                    topics=self._topics,
+                    refused_queries=self._refused_queries,
+                    escalated=self._escalated,
+                    faq_hits=self._faq_hits,
+                    avg_first_audio_ms=avg_fa,
+                    log_jsonl_path=str(self._log_path) if self._log_path else "",
+                    wav_path=str(self._wav_path) if (self._wav_path and self._wav_path.exists()) else "",
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("[%s] Failed saving post-call summary: %s", call_id, exc)
             self._log_record(
                 {
                     "event": "call_end",
                     "call_id": call_id,
                     "duration_s": duration_s,
                     "turns": self._turn_counter,
-                    "ts": datetime.now().isoformat(timespec="seconds"),
+                    "ts": ended_iso,
                 }
             )
             LOGGER.info("[%s] Call ended (%.1fs, %d turn(s))", call_id, duration_s, self._turn_counter)

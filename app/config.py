@@ -64,9 +64,17 @@ MODEL_FALLBACKS: dict[str, tuple[str, ...]] = {
     "glm-5.3-flash": ("deepseek-v4-flash", "gemini-3.5-flash-lite"),
 }
 
-#: Embedding Google Gemini.
-EMBEDDING_PROVIDER = "gemini"
-EMBEDDING_MODEL = _read_model_setting("EMBEDDING_MODEL", "gemini-embedding-2")
+#: Embedding provider ('local' BGE-M3 on local STT embed service (CPU INT8 by default) or 'gemini' cloud API).
+EMBEDDING_PROVIDER = os.environ.get("EMBEDDING_PROVIDER", "local").strip().lower()
+LOCAL_EMBEDDING_MODEL = _read_model_setting("LOCAL_EMBEDDING_MODEL", "BAAI/bge-m3")
+LOCAL_EMBEDDING_URL = os.environ.get("LOCAL_EMBEDDING_URL", "http://127.0.0.1:8001/embed")
+EMBEDDING_MODEL = (
+    LOCAL_EMBEDDING_MODEL
+    if EMBEDDING_PROVIDER == "local"
+    else _read_model_setting("EMBEDDING_MODEL", "gemini-embedding-2")
+)
+LOCAL_DENSE_THRESHOLD = float(os.environ.get("LOCAL_DENSE_THRESHOLD", "0.52"))
+LOCAL_TURN1_RESCUE_FLOOR = float(os.environ.get("LOCAL_TURN1_RESCUE_FLOOR", "0.48"))
 
 #: Task type embedding. Index dan query harus memakai ruang embedding yang
 #: sama.
@@ -124,6 +132,7 @@ class RetrievalConfig:
     use_rerank: bool = False
     use_query_rewrite: bool = True
     use_crosslingual_turn1: bool = True
+    use_crosslingual_multiturn: bool = True
     turn1_rewrite_rescue_floor: float = 0.61
 
     # Batasi pencarian ke dokumen tertentu; tuple kosong berarti semua.

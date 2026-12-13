@@ -108,6 +108,19 @@ class BridgeConfig:
     low_conf_retry_hindi: str = "माफ़ कीजिए, आपकी आवाज़ साफ़ नहीं आई। कृपया दोबारा बोलिए।"
     low_conf_retry_english: str = "Sorry, I did not catch that clearly. Could you please repeat?"
     low_conf_retry_chhattisgarhi: str = "मोला माफ करहू, आपमन के आवाज साफ नइ आइस। कृपा करके फेर ले बोलहू।"
+    auto_escalate_refusal_streak: int = int(os.getenv("PHONE_BRIDGE_AUTO_ESCALATE_REFUSALS", "2"))
+    escalation_reply_hindi: str = (
+        "जी बिल्कुल, मैंने आपका अनुरोध हमारे शैक्षणिक कार्यालय के लिए दर्ज कर लिया है। "
+        "आप कार्यदिवसों में शून्य सात सात एक, दो चार सात, चार एक आठ दो पर भी संपर्क कर सकते हैं।"
+    )
+    escalation_reply_english: str = (
+        "Sure, I have logged a callback request for you with the IIIT Naya Raipur Academic Office. "
+        "You can also reach our helpline at zero seven seven one, two four seven, four one eight two on working days."
+    )
+    escalation_reply_chhattisgarhi: str = (
+        "हव जी, मैं आपमन के कॉल बैक अनुरोध ला शैक्षणिक कार्यालय बर दर्ज कर ले हंव। "
+        "आपमन काम के दिन म शून्य सात सात एक, दो चार सात, चार एक आठ दो म भी संपर्क कर सकथो।"
+    )
     reprompt_text: str = "क्या आप सुन पा रहे हैं? कृपया अपना सवाल पूछिए।"
     goodbye_text: str = "धन्यवाद! आई आई आई टी नया रायपुर में कॉल करने के लिए शुक्रिया। नमस्ते!"
     max_duration_text: str = (
@@ -117,4 +130,13 @@ class BridgeConfig:
 
     # --- Logging & debug ---
     log_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "logs" / "phone_calls")
+    helpdesk_db_path: Path | None = None
     record_calls_wav: bool = _env_bool("PHONE_BRIDGE_RECORD_WAV", True)
+
+    def __post_init__(self) -> None:
+        if self.helpdesk_db_path is None:
+            default_log_dir = PROJECT_ROOT / "logs" / "phone_calls"
+            if self.log_dir == default_log_dir:
+                self.helpdesk_db_path = PROJECT_ROOT / "logs" / "helpdesk.db"
+            else:
+                self.helpdesk_db_path = self.log_dir / "helpdesk.db"

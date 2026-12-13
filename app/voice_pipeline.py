@@ -21,12 +21,15 @@ from typing import Callable, Iterator
 
 from app.citations import strip_inline_source_lines
 from app.config import DEFAULT_RETRIEVAL_CONFIG, RetrievalConfig
+from app.entity_normalizer import mentions_faculty_name, normalize_query_for_retrieval
+from app.faq_cache import SemanticFaqCache
 from app.llm_client import call_llm_stream, warm_up_client
 from app.prompt_builder import (
     build_no_context_response,
     build_prompt,
     detect_query_language,
 )
+from app.query_rewriter import needs_rewrite
 from app.retrieval import HybridRetriever, RetrievalOutcome
 
 LOGGER = logging.getLogger(__name__)
@@ -128,6 +131,7 @@ class VoiceTurnStats:
     detected_language: str = "hindi"
     refused: bool = False
     was_rewritten: bool = False
+    faq_cache_hit: bool = False
     effective_query: str = ""
     cancelled: bool = False
     retrieve_ms: float = 0.0
@@ -146,10 +150,19 @@ class VoicePipeline:
         retriever: HybridRetriever | None = None,
         config: RetrievalConfig = DEFAULT_RETRIEVAL_CONFIG,
         llm_stream_fn: Callable[..., Iterator[str]] = call_llm_stream,
+        faq_cache: SemanticFaqCache | None = None,
+        enable_faq_cache: bool | None = None,
     ) -> None:
         self._retriever = retriever
         self._config = config
         self._llm_stream_fn = llm_stream_fn
+        use_cache = (retriever is None) if enable_faq_cache is None else enable_faq_cache
+        if faq_cache is not None:
+            self._faq_cache: SemanticFaqCache | None = faq_cache
+        elif use_cache:
+            self._faq_cache = SemanticFaqCache()
+        else:
+            self._faq_cache = None
 
     @property
     def retriever(self) -> HybridRetriever:
@@ -158,9 +171,14 @@ class VoicePipeline:
         return self._retriever
 
     def warm_up(self) -> None:
-        """Load the FAISS/BM25 index and warm up the Gemini client before calls arrive."""
+        """Load the FAISS/BM25 index, warm up the Gemini client, and pre-embed FAQs."""
         _ = self.retriever
         warm_up_client()
+        if self._faq_cache is not None:
+            try:
+                self._faq_cache.warm_up()
+            except Exception as exc:
+                LOGGER.warning("FAQ cache warmup skipped: %s", exc)
 
     def stream_answer(
         self,
@@ -190,6 +208,43 @@ class VoicePipeline:
             stats.cancelled = True
             stats.total_ms = (time.perf_counter() - t0) * 1000
             return
+
+        detected_lang = detect_query_language(
+            query,
+            hint_lang=lang_hint,
+            session_lang=session_lang,
+        )
+        normalized_query = normalize_query_for_retrieval(query)
+
+        if self._faq_cache is not None:
+            hit = self._faq_cache.lookup(
+                normalized_query,
+                detected_lang,
+                chat_history=history,
+            )
+            if hit is not None and not _cancelled():
+                stats.faq_cache_hit = True
+                stats.detected_language = detected_lang
+                stats.effective_query = normalized_query
+                elapsed = (time.perf_counter() - t0) * 1000
+                stats.retrieve_ms = elapsed
+                stats.first_token_ms = elapsed
+                emitted_any: list[str] = []
+                for raw_sent in re.split(r"(?<=[।?!.])\s+", hit.answer.strip()):
+                    if _cancelled():
+                        stats.cancelled = True
+                        break
+                    cleaned = clean_spoken_sentence(raw_sent)
+                    if not cleaned:
+                        continue
+                    if stats.first_sentence_ms is None:
+                        stats.first_sentence_ms = (time.perf_counter() - t0) * 1000
+                    stats.sentences.append(cleaned)
+                    emitted_any.append(cleaned)
+                    yield cleaned
+                stats.full_text = " ".join(emitted_any).strip()
+                stats.total_ms = (time.perf_counter() - t0) * 1000
+                return
 
         t_ret = time.perf_counter()
         outcome: RetrievalOutcome = self.retriever.retrieve(
@@ -264,6 +319,20 @@ class VoicePipeline:
 
         stats.full_text = clean_spoken_sentence("".join(raw_parts))
         stats.total_ms = (time.perf_counter() - t0) * 1000
+
+        if (
+            self._faq_cache is not None
+            and not stats.cancelled
+            and not outcome.refused
+            and stats.full_text
+            and not outcome.was_rewritten
+            and not needs_rewrite(normalized_query, history, translate_indic=False)
+            and not mentions_faculty_name(normalized_query)
+        ):
+            try:
+                self._faq_cache.put_runtime(normalized_query, detected_lang, stats.full_text)
+            except Exception as exc:
+                LOGGER.debug("FAQ runtime cache store skipped: %s", exc)
 
 
 def _cli() -> int:
