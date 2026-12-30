@@ -1,6 +1,4 @@
 [theme]
-# Selaras dengan app/theme.py, yang mengikuti bahasa desain portal akademik
-# kampus: latar biru sangat muda, kartu putih, aksen cyan.
 base = "light"
 primaryColor = "#1B9DC4"
 backgroundColor = "#F2F9FC"

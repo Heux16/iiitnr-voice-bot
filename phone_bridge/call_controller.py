@@ -298,6 +298,7 @@ class CallController:
         self._caller_label: str = ""
         self._call_started_iso: str = ""
         self._consecutive_refusals: int = 0
+        self._spoken_escalation_notice: bool = False
         self._topics: list[str] = []
         self._refused_queries: list[str] = []
         self._escalated: bool = False
@@ -511,22 +512,72 @@ class CallController:
                 if stats.refused:
                     self._consecutive_refusals += 1
                     self._refused_queries.append(transcript)
+                    esc_lang = self._locked_language or stats.detected_language
+                    turn_ticket_id: int | None = None
+                    try:
+                        turn_ticket_id, created_new, ask_count = self._helpdesk_store.raise_or_increment_ticket(
+                            query=transcript,
+                            channel="phone",
+                            call_id=self._call_id,
+                            caller_label=self._caller_label,
+                            language=esc_lang,
+                            reason="oos_unanswered_phone",
+                            refusal_detail="voice_refusal",
+                        )
+                        self._escalated = True
+                        self._log_record(
+                            {
+                                "event": "escalation_ticket",
+                                "call_id": self._call_id,
+                                "ticket_id": turn_ticket_id,
+                                "reason": "oos_unanswered_phone",
+                                "language": esc_lang,
+                                "query": transcript,
+                                "created_new": created_new,
+                                "ask_count": ask_count,
+                                "ts": datetime.now().isoformat(timespec="seconds"),
+                            }
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.warning("[%s] Failed auto-raising ticket: %s", self._call_id, exc)
+
                     if (
                         self._cfg.auto_escalate_refusal_streak > 0
                         and self._consecutive_refusals >= self._cfg.auto_escalate_refusal_streak
-                        and not self._escalated
+                        and not self._spoken_escalation_notice
                     ):
-                        esc_lang = self._locked_language or stats.detected_language
-                        self._record_escalation_ticket(
-                            language=esc_lang,
-                            reason="repeated_refusal",
-                            query="; ".join(self._refused_queries[-self._cfg.auto_escalate_refusal_streak :]),
-                        )
+                        if self._cfg.auto_escalate_refusal_streak > 1:
+                            self._record_escalation_ticket(
+                                language=esc_lang,
+                                reason="repeated_refusal",
+                                query="; ".join(self._refused_queries[-self._cfg.auto_escalate_refusal_streak :]),
+                            )
+                        self._spoken_escalation_notice = True
                         self.state = CallState.SPEAKING
                         await self._speak_fixed(self._escalation_reply_for(esc_lang), allow_barge_in=True)
                         await self._player.wait_until_drained(timeout=15.0)
                 else:
+                    turn_ticket_id = None
                     self._consecutive_refusals = 0
+
+                try:
+                    self._helpdesk_store.log_query(
+                        channel="phone",
+                        session_id=self._call_id,
+                        query=transcript,
+                        effective_query=stats.effective_query,
+                        response=stats.full_text,
+                        language=stats.detected_language,
+                        answered=not stats.refused,
+                        refused=stats.refused,
+                        refusal_reason="voice_refusal" if stats.refused else "",
+                        faq_cache_hit=stats.faq_cache_hit,
+                        retrieve_ms=round(stats.retrieve_ms, 1),
+                        total_ms=round((time.perf_counter() - t_turn_start) * 1000.0, 1),
+                        ticket_id=turn_ticket_id,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning("[%s] Failed logging phone query: %s", self._call_id, exc)
         except asyncio.CancelledError:
             cancel_event.set()
             self._player.stop_now()
@@ -592,6 +643,7 @@ class CallController:
         self._low_conf_streak = 0
         self._turn_counter = 0
         self._consecutive_refusals = 0
+        self._spoken_escalation_notice = False
         self._topics = []
         self._refused_queries = []
         self._escalated = False

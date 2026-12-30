@@ -635,3 +635,8 @@ class SemanticFaqCache:
             self._runtime.move_to_end(key)
             while len(self._runtime) > self.max_runtime_entries:
                 self._runtime.popitem(last=False)
+
+    def clear_runtime_cache(self) -> None:
+        """Clear runtime cached answers after a Knowledge Base update."""
+        with self._lock:
+            self._runtime.clear()

@@ -171,6 +171,288 @@ def compute_dashboard_kpis(
     }
 
 
+def compute_unified_analytics(
+    query_logs: list[dict[str, Any]],
+    call_sessions: list[dict[str, Any]],
+    tickets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Aggregate unified analytics across Web `query_logs`, Phone `query_logs` / JSONL
+    call sessions (deduplicated by `call_id`), and deduplicated tickets.
+    """
+    logged_phone_sessions = {
+        str(r.get("session_id") or "")
+        for r in query_logs
+        if str(r.get("channel") or "").lower() == "phone" and r.get("session_id")
+    }
+
+    records: list[dict[str, Any]] = []
+    for row in query_logs:
+        records.append({
+            "ts": row.get("created_at") or "",
+            "channel": (row.get("channel") or "web").lower(),
+            "language": (row.get("language") or "unknown").lower(),
+            "answered": bool(row.get("answered")),
+            "refused": bool(row.get("refused")),
+            "refusal_reason": row.get("refusal_reason") or "",
+            "faq_cache_hit": bool(row.get("faq_cache_hit")),
+            "retrieve_ms": row.get("retrieve_ms"),
+        })
+
+    all_first_audio: list[float] = []
+    for sess in call_sessions:
+        call_id = str(sess.get("call_id") or "")
+        turns = sess.get("turns") or []
+        for t in turns:
+            if t.get("first_audio_ms") is not None:
+                all_first_audio.append(float(t["first_audio_ms"]))
+        if call_id and call_id in logged_phone_sessions:
+            continue
+        for t in turns:
+            if t.get("cancelled"):
+                continue
+            refused = bool(t.get("refused"))
+            records.append({
+                "ts": t.get("ts") or sess.get("started_at") or "",
+                "channel": "phone",
+                "language": str(t.get("language") or sess.get("locked_language") or "unknown").lower(),
+                "answered": not refused,
+                "refused": refused,
+                "refusal_reason": "voice_refusal" if refused else "",
+                "faq_cache_hit": bool(t.get("faq_cache_hit")),
+                "retrieve_ms": t.get("retrieve_ms"),
+            })
+
+    total_queries = len(records)
+    web_queries = sum(1 for r in records if r["channel"] == "web")
+    phone_queries = sum(1 for r in records if r["channel"] == "phone")
+    answered_queries = sum(1 for r in records if r["answered"])
+    refused_queries = sum(1 for r in records if r["refused"])
+    faq_hits = sum(1 for r in records if r["faq_cache_hit"])
+
+    retrieve_vals = [float(r["retrieve_ms"]) for r in records if r["retrieve_ms"] is not None]
+    by_language: Counter[str] = Counter()
+    by_channel: Counter[str] = Counter()
+    by_reason: Counter[str] = Counter()
+    daily_buckets: dict[str, dict[str, int]] = {}
+
+    for rec in records:
+        by_language[rec["language"]] += 1
+        by_channel[rec["channel"]] += 1
+        if rec["refused"]:
+            reason_key = rec["refusal_reason"] or "unspecified"
+            by_reason[reason_key] += 1
+        date_str = str(rec["ts"])[:10] if rec["ts"] else "unknown"
+        if len(date_str) == 10 and date_str[4] == "-":
+            bucket = daily_buckets.setdefault(date_str, {"answered": 0, "refused": 0, "total": 0})
+            bucket["total"] += 1
+            if rec["refused"]:
+                bucket["refused"] += 1
+            else:
+                bucket["answered"] += 1
+
+    daily_counts = [
+        {"date": day, **counts}
+        for day, counts in sorted(daily_buckets.items())
+    ]
+
+    open_tickets = [t for t in tickets if str(t.get("status") or "").lower() == "open"]
+    resolved_tickets = [t for t in tickets if str(t.get("status") or "").lower() == "resolved"]
+    dismissed_tickets = [t for t in tickets if str(t.get("status") or "").lower() == "dismissed"]
+    open_ticket_asks = sum(int(t.get("ask_count") or 1) for t in open_tickets)
+    published_kb_tickets = sum(1 for t in tickets if t.get("kb_published"))
+
+    top_unanswered = sorted(
+        [
+            {
+                "ticket_id": t.get("ticket_id"),
+                "query": t.get("unresolved_query") or "",
+                "ask_count": int(t.get("ask_count") or 1),
+                "channel": t.get("channel") or "phone",
+                "language": t.get("language") or "-",
+                "status": t.get("status") or "open",
+                "last_asked_at": t.get("last_asked_at") or t.get("created_at") or "",
+            }
+            for t in tickets
+            if (t.get("unresolved_query") or "").strip()
+        ],
+        key=lambda item: (item["ask_count"], item["last_asked_at"]),
+        reverse=True,
+    )[:20]
+
+    return {
+        "total_queries": total_queries,
+        "web_queries": web_queries,
+        "phone_queries": phone_queries,
+        "answered_queries": answered_queries,
+        "refused_queries": refused_queries,
+        "answer_rate": round(answered_queries / total_queries, 4) if total_queries else 0.0,
+        "refusal_rate": round(refused_queries / total_queries, 4) if total_queries else 0.0,
+        "faq_hit_rate": round(faq_hits / total_queries, 4) if total_queries else 0.0,
+        "avg_retrieve_ms": round(sum(retrieve_vals) / len(retrieve_vals), 1) if retrieve_vals else None,
+        "avg_first_audio_ms": (
+            round(sum(all_first_audio) / len(all_first_audio), 1) if all_first_audio else None
+        ),
+        "open_tickets": len(open_tickets),
+        "open_ticket_asks": open_ticket_asks,
+        "resolved_tickets": len(resolved_tickets),
+        "dismissed_tickets": len(dismissed_tickets),
+        "published_kb_tickets": published_kb_tickets,
+        "by_language": dict(by_language),
+        "by_channel": dict(by_channel),
+        "by_reason": dict(by_reason),
+        "daily_counts": daily_counts,
+        "top_unanswered": top_unanswered,
+    }
+
+
+def render_phone_call_inspector(log_dir: Path, db_path: Path) -> None:
+    """Render live & recent phone call sessions, audio playback, and post-call summaries."""
+    import pandas as pd
+    import streamlit as st
+
+    hdr_col, btn_col = st.columns([5, 1])
+    with hdr_col:
+        st.subheader("📞 Phone Call Inspector")
+        st.caption("Live tail of `logs/phone_calls/*.jsonl`, caller audio recordings, and post-call summaries.")
+    with btn_col:
+        st.write("")
+        if st.button("🔄 Refresh Calls", use_container_width=True):
+            st.rerun()
+
+    store = HelpdeskStore(db_path)
+    sessions = load_call_log_sessions(log_dir, limit=50)
+    tickets = store.list_tickets(status="all", limit=200)
+    summaries = store.list_call_summaries(limit=100)
+    kpis = compute_dashboard_kpis(sessions, tickets)
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Total Calls", kpis["total_calls"])
+    m2.metric("Active Calls", kpis["active_calls"])
+    m3.metric(
+        "Avg First Audio",
+        f"{kpis['avg_first_audio_ms']:.0f} ms" if kpis["avg_first_audio_ms"] is not None else "-",
+    )
+    m4.metric(
+        "Avg Retrieval",
+        f"{kpis['avg_retrieve_ms']:.0f} ms" if kpis["avg_retrieve_ms"] is not None else "-",
+    )
+    m5.metric("FAQ Hit Rate", f"{kpis['faq_hit_rate']:.0%}")
+
+    tab_calls, tab_summaries = st.tabs(
+        ["📞 Live & Recent Calls", "📝 Post-Call Summaries"]
+    )
+
+    with tab_calls:
+        if not sessions:
+            st.info(f"No phone call logs found yet in `{log_dir}`.")
+        else:
+            call_rows = [
+                {
+                    "Call ID": s["call_id"],
+                    "Status": "🟢 Active" if s["status"] == "active" else "⚪ Ended",
+                    "Caller": s["caller"] or "-",
+                    "Started": s["started_at"] or "-",
+                    "Duration (s)": s["duration_s"] if s["duration_s"] is not None else "-",
+                    "Turns": s["turn_count"],
+                    "Locked Lang": s["locked_language"] or "auto",
+                    "FAQ Hits": s["faq_hits"],
+                    "Refusals": s["refusals"],
+                    "Avg 1st Audio (ms)": (
+                        s["avg_first_audio_ms"] if s["avg_first_audio_ms"] is not None else "-"
+                    ),
+                }
+                for s in sessions
+            ]
+            st.dataframe(pd.DataFrame(call_rows), hide_index=True, width="stretch")
+
+            labels = [
+                f"{s['call_id']} · {s['caller'] or 'Unknown'} · {s['started_at'] or '-'} ({s['status']})"
+                for s in sessions
+            ]
+            chosen_idx = st.selectbox(
+                "Inspect Call",
+                options=list(range(len(sessions))),
+                format_func=lambda idx: labels[idx],
+                key="inspector_call_select",
+            )
+            sel = sessions[chosen_idx]
+
+            c_info, c_audio = st.columns([2, 1])
+            with c_info:
+                st.markdown(
+                    f"**Call `{sel['call_id']}`** · Caller: `{sel['caller'] or '-'}` · "
+                    f"Language Lock: `{sel['locked_language'] or 'auto'}` · "
+                    f"Low-Conf Drops: `{len(sel['low_conf_events'])}` · "
+                    f"Language Switches: `{len(sel['language_switches'])}` · "
+                    f"Escalations: `{len(sel['escalations'])}`"
+                )
+            with c_audio:
+                wav_path = sel.get("wav_path")
+                if wav_path and Path(wav_path).exists():
+                    st.audio(Path(wav_path).read_bytes(), format="audio/wav")
+
+            turns = sel.get("turns") or []
+            if turns:
+                turn_rows = [
+                    {
+                        "Turn": t.get("turn_id"),
+                        "Language": t.get("language"),
+                        "Locked": t.get("language_locked") or "-",
+                        "STT Conf": t.get("stt_confidence"),
+                        "FAQ Hit": "✅" if t.get("faq_cache_hit") else "",
+                        "Refused": "⚠️" if t.get("refused") else "",
+                        "Retrieve (ms)": t.get("retrieve_ms"),
+                        "1st Token (ms)": t.get("first_token_ms"),
+                        "1st Audio (ms)": t.get("first_audio_ms"),
+                        "Total (ms)": t.get("total_ms"),
+                        "Caller Query": t.get("query", ""),
+                        "Assistant Response": t.get("response", ""),
+                    }
+                    for t in turns
+                ]
+                st.dataframe(pd.DataFrame(turn_rows), hide_index=True, width="stretch")
+
+            events_extra = (
+                sel.get("low_conf_events", [])
+                + sel.get("language_switches", [])
+                + sel.get("escalations", [])
+            )
+            if events_extra:
+                with st.expander(f"Control & Diagnostic Events ({len(events_extra)})", expanded=False):
+                    st.json(events_extra)
+
+    with tab_summaries:
+        if not summaries:
+            st.info("No completed post-call summaries recorded yet.")
+        else:
+            df_sum = pd.DataFrame(
+                [
+                    {
+                        "Call ID": row["call_id"],
+                        "Caller": row["caller_label"] or "-",
+                        "Started": row["started_at"],
+                        "Duration (s)": row["duration_s"],
+                        "Turns": row["turns"],
+                        "Primary Lang": row["primary_language"],
+                        "FAQ Hits": row["faq_hits"],
+                        "Escalated": "✅" if row["escalated"] else "",
+                        "Avg 1st Audio (ms)": row["avg_first_audio_ms"],
+                        "Summary": row["summary_text"],
+                    }
+                    for row in summaries
+                ]
+            )
+            st.dataframe(df_sum, hide_index=True, width="stretch")
+            st.download_button(
+                "⬇️ Download Call Summaries (CSV)",
+                data=df_sum.to_csv(index=False).encode("utf-8"),
+                file_name="iiitnr_call_summaries.csv",
+                mime="text/csv",
+                key="inspector_download_summaries",
+            )
+
+
 def render_phone_operator_dashboard(log_dir: Path, db_path: Path) -> None:
     """Render the live phone monitor, callback ticket queue, and post-call summaries."""
     import pandas as pd

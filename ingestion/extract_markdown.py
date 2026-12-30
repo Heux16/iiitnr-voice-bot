@@ -12,6 +12,7 @@ from ingestion.chunking import Chunk
 from ingestion.extract_text import ExtractionReport
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_HTML_COMMENT_RE = re.compile(r"^<!--.*-->$")
 
 
 def _split_long_text(text: str, max_chars: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -144,6 +145,8 @@ def extract_markdown_with_report(
         stripped = line.strip()
         if not stripped:
             flush_paragraph()
+            continue
+        if _HTML_COMMENT_RE.match(stripped):
             continue
 
         match = _HEADING_RE.match(stripped)

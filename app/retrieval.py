@@ -34,6 +34,7 @@ Pertahanan anti-halusinasi berlapis:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -284,11 +285,23 @@ class HybridRetriever:
         self.metadata: list[dict] | None = None
         self.index_info: dict = {}
         self.lexical_index: LexicalIndex | None = None
+        self._reload_lock = threading.RLock()
+        self._loaded_signature: tuple[int, int, int] | None = None
 
         self._load_index()
         self._build_lexical_index()
 
     # ── Loading ────────────────────────────────
+
+    def _disk_signature(self) -> tuple[int, int, int] | None:
+        index_path = self.index_dir / "faiss.index"
+        metadata_path = self.index_dir / "metadata.json"
+        try:
+            idx_stat = index_path.stat()
+            meta_stat = metadata_path.stat()
+        except OSError:
+            return None
+        return (idx_stat.st_mtime_ns, meta_stat.st_mtime_ns, meta_stat.st_size)
 
     def _load_index(self) -> None:
         """Muat FAISS index, metadata, dan info build dari disk."""
@@ -303,23 +316,48 @@ class HybridRetriever:
                     "Jalankan `python ingestion/build_index.py` terlebih dahulu."
                 )
 
-        self.index = faiss.read_index(str(index_path))
+        index = faiss.read_index(str(index_path))
 
         with open(metadata_path, "r", encoding="utf-8") as f:
-            self.metadata = json.load(f)
+            metadata = json.load(f)
 
+        index_info: dict = {}
         if info_path.exists():
             try:
                 with open(info_path, "r", encoding="utf-8") as f:
-                    self.index_info = json.load(f)
+                    index_info = json.load(f)
             except (OSError, json.JSONDecodeError):
-                self.index_info = {}
+                index_info = {}
 
-        if self.index.ntotal != len(self.metadata):
+        if index.ntotal != len(metadata):
             raise ValueError(
-                f"Index dan metadata tidak sinkron: {self.index.ntotal} vector "
-                f"vs {len(self.metadata)} entri metadata. Bangun ulang index."
+                f"Index dan metadata tidak sinkron: {index.ntotal} vector "
+                f"vs {len(metadata)} entri metadata. Bangun ulang index."
             )
+
+        self.index = index
+        self.metadata = metadata
+        self.index_info = index_info
+        self._loaded_signature = self._disk_signature()
+
+    def reload_if_updated(self) -> bool:
+        """Hot-reload FAISS and BM25 indexes when index files on disk change."""
+        if getattr(self, "_loaded_signature", None) is None:
+            return False
+        current = self._disk_signature()
+        if current is None or current == self._loaded_signature:
+            return False
+        lock = getattr(self, "_reload_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._reload_lock = lock
+        with lock:
+            current = self._disk_signature()
+            if current is None or current == self._loaded_signature:
+                return False
+            self._load_index()
+            self._build_lexical_index()
+            return True
 
     def _build_lexical_index(self) -> None:
         self.lexical_index = LexicalIndex.from_metadata(self.metadata or [])
@@ -472,6 +510,7 @@ class HybridRetriever:
             `RetrievalOutcome` berisi konteks terpilih, seluruh kandidat
             beserta skornya, status penolakan, dan waktu tiap tahap.
         """
+        self.reload_if_updated()
         cfg = self._effective_config(config or self.config)
         timings: dict[str, float] = {}
 
@@ -810,6 +849,7 @@ class HybridRetriever:
         Dipertahankan untuk baseline evaluasi dan pemanggil lama. Untuk
         pipeline lengkap gunakan `retrieve()`.
         """
+        self.reload_if_updated()
         results: list[RetrievalCandidate] = []
         for rank, (doc_id, score) in enumerate(self.dense_search(query_embedding, top_k), 1):
             if score < threshold:

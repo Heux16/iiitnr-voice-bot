@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import threading
+import time
 import uuid
 
 import pandas as pd
@@ -25,7 +26,7 @@ import streamlit as st
 # Add project root to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.answer_guard import diagnose_answer
+from app.answer_guard import diagnose_answer, is_refusal_answer
 from app.citations import (
     extract_cited_pages,
     strip_inline_source_lines,
@@ -38,6 +39,7 @@ from app.config import (
     UTILITY_MODEL,
     RetrievalConfig,
 )
+from app.helpdesk_store import HelpdeskStore
 from app.llm_client import (
     LLMConfigError,
     call_llm,
@@ -126,6 +128,30 @@ def load_test_questions() -> list[dict]:
         return []
     with open(eval_path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def get_helpdesk_store() -> HelpdeskStore:
+    """Return the SQLite store for tickets and web/phone query logs."""
+    return HelpdeskStore(PROJECT_ROOT / "logs" / "helpdesk.db")
+
+
+def _format_ticket_notice(ticket_id: int, language: str) -> str:
+    """Localized automatic ticket notification appended on unanswered queries."""
+    lang = (language or "english").strip().lower()
+    if lang in ("hindi", "hi"):
+        return (
+            f"\n\n🎫 **सहायता टिकट #{ticket_id} स्वतः दर्ज किया गया:** "
+            "हमारी एडमिन टीम को आपका प्रश्न मिल गया है और वे शीघ्र ही नॉलेज बेस अपडेट करेंगे।"
+        )
+    if lang in ("chhattisgarhi", "hne", "cg"):
+        return (
+            f"\n\n🎫 **सहायता टिकट #{ticket_id} अपने-आप दर्ज हो गे हे:** "
+            "हमर एडमिन टीम ला आपमन के सवाल मिल गे हे अउ जल्दी ही नॉलेज बेस म जानकारी जोड़े जाही।"
+        )
+    return (
+        f"\n\n🎫 **Support Ticket #{ticket_id} Raised Automatically:** "
+        "Our admin team has received your question and will update the knowledge base once answered."
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -1529,6 +1555,10 @@ def _handle_query(
             )
             return
 
+    t_start = time.perf_counter()
+    session_id = st.session_state.setdefault("web_session_id", uuid.uuid4().hex[:8])
+    store = get_helpdesk_store()
+
     st.session_state.messages.append({"role": "user", "content": query})
     with st.chat_message("user", avatar="🧑‍🎓"):
         st.markdown(query)
@@ -1598,9 +1628,50 @@ def _handle_query(
         if operator_mode:
             st.caption(f"🗣️ Detected query language: **{detected_lang.capitalize()}**")
 
+        top_dense_score = outcome.gate.get("max_dense_score") if isinstance(outcome.gate, dict) else None
+        retrieve_ms = outcome.total_ms
+
         if outcome.refused:
             response = build_no_context_response(language=detected_lang)
-            st.markdown(response)
+            ticket_id: int | None = None
+            try:
+                ticket_id, _created, _count = store.raise_or_increment_ticket(
+                    query=query,
+                    channel="web",
+                    call_id=session_id,
+                    caller_label="Web User",
+                    language=detected_lang,
+                    reason="oos_retrieval_refusal",
+                    refusal_detail=outcome.refusal_reason,
+                )
+            except Exception as exc:
+                LOGGER.warning("Failed raising auto ticket: %s", exc)
+
+            display_response = (
+                response + _format_ticket_notice(ticket_id, detected_lang)
+                if ticket_id is not None
+                else response
+            )
+            try:
+                store.log_query(
+                    channel="web",
+                    session_id=session_id,
+                    query=query,
+                    effective_query=outcome.effective_query,
+                    response=display_response,
+                    language=detected_lang,
+                    answered=False,
+                    refused=True,
+                    refusal_reason=outcome.refusal_reason,
+                    retrieve_ms=retrieve_ms,
+                    total_ms=(time.perf_counter() - t_start) * 1000,
+                    top_dense_score=float(top_dense_score) if top_dense_score is not None else None,
+                    ticket_id=ticket_id,
+                )
+            except Exception as exc:
+                LOGGER.warning("Failed logging refused web query: %s", exc)
+
+            st.markdown(display_response)
             if operator_mode:
                 render_retrieval_debug(debug)
 
@@ -1633,7 +1704,7 @@ def _handle_query(
 
             st.session_state.messages.append({
                 "role": "assistant",
-                "content": response,
+                "content": display_response,
                 "audio": audio_data,
                 "debug": debug,
             })
@@ -1749,8 +1820,14 @@ def _handle_query(
             page for context in outcome.contexts for page in context.page_numbers
         }
         diagnostic = diagnose_answer(response, context_pages)
+        ticket_id_llm: int | None = None
+        was_unanswered = False
+        log_refusal_reason = ""
+
         if diagnostic is not None:
             diagnostic_code, diagnostic_detail = diagnostic
+            was_unanswered = True
+            log_refusal_reason = diagnostic_code
             LOGGER.warning(
                 "answer_guard_rejected code=%s detail=%s",
                 diagnostic_code,
@@ -1772,6 +1849,33 @@ def _handle_query(
                 "I apologize, but the AI service could not produce a verified answer "
                 "at this time. Please try again later."
             )
+            try:
+                ticket_id_llm, _created, _count = store.raise_or_increment_ticket(
+                    query=query,
+                    channel="web",
+                    call_id=session_id,
+                    caller_label="Web User",
+                    language=detected_lang,
+                    reason="answer_guard_blocked",
+                    refusal_detail=f"{diagnostic_code}: {diagnostic_detail}",
+                )
+            except Exception as exc:
+                LOGGER.warning("Failed raising answer_guard ticket: %s", exc)
+        elif is_refusal_answer(response):
+            was_unanswered = True
+            log_refusal_reason = "oos_llm_refusal"
+            try:
+                ticket_id_llm, _created, _count = store.raise_or_increment_ticket(
+                    query=query,
+                    channel="web",
+                    call_id=session_id,
+                    caller_label="Web User",
+                    language=detected_lang,
+                    reason="oos_llm_refusal",
+                    refusal_detail="llm_could_not_answer_from_context",
+                )
+            except Exception as exc:
+                LOGGER.warning("Failed raising llm refusal ticket: %s", exc)
 
         cited_pages = set(extract_cited_pages(response))
         source_refs = build_source_references(
@@ -1779,7 +1883,28 @@ def _handle_query(
             cited_pages=cited_pages,
         )
         display_response = strip_inline_source_lines(response)
+        if was_unanswered and ticket_id_llm is not None:
+            display_response = display_response + _format_ticket_notice(ticket_id_llm, detected_lang)
         message_placeholder.markdown(display_response)
+
+        try:
+            store.log_query(
+                channel="web",
+                session_id=session_id,
+                query=query,
+                effective_query=outcome.effective_query,
+                response=display_response,
+                language=detected_lang,
+                answered=not was_unanswered,
+                refused=was_unanswered,
+                refusal_reason=log_refusal_reason,
+                retrieve_ms=retrieve_ms,
+                total_ms=(time.perf_counter() - t_start) * 1000,
+                top_dense_score=float(top_dense_score) if top_dense_score is not None else None,
+                ticket_id=ticket_id_llm,
+            )
+        except Exception as exc:
+            LOGGER.warning("Failed logging web query: %s", exc)
 
         # Fallback if streaming audio was not captured
         if enable_tts and not audio_data and display_response:

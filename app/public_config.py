@@ -60,3 +60,12 @@ def public_rate_window_seconds() -> int:
         return max(60, int(_read_config_value("PUBLIC_RATE_WINDOW_SECONDS") or 3600))
     except (TypeError, ValueError):
         return 3600
+
+
+def admin_portal_password() -> str:
+    """Password for the dedicated Admin Portal (`ADMIN_PORTAL_PASSWORD`)."""
+    value = _read_config_value("ADMIN_PORTAL_PASSWORD")
+    if value is None:
+        return "admin123"
+    cleaned = str(value).strip()
+    return cleaned or "admin123"

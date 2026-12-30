@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
+from app.answer_guard import is_refusal_answer
 from app.citations import strip_inline_source_lines
 from app.config import DEFAULT_RETRIEVAL_CONFIG, RetrievalConfig
 from app.entity_normalizer import mentions_faculty_name, normalize_query_for_retrieval
@@ -209,6 +210,11 @@ class VoicePipeline:
             stats.total_ms = (time.perf_counter() - t0) * 1000
             return
 
+        if self._retriever is not None:
+            reload_fn = getattr(self._retriever, "reload_if_updated", None)
+            if callable(reload_fn) and reload_fn() and self._faq_cache is not None:
+                self._faq_cache.clear_runtime_cache()
+
         detected_lang = detect_query_language(
             query,
             hint_lang=lang_hint,
@@ -268,6 +274,11 @@ class VoicePipeline:
             stats.total_ms = (time.perf_counter() - t0) * 1000
             return
 
+        if self._retriever is not None:
+            reload_fn = getattr(self._retriever, "reload_if_updated", None)
+            if callable(reload_fn) and reload_fn() and self._faq_cache is not None:
+                self._faq_cache.clear_runtime_cache()
+
         if outcome.refused:
             stats.refused = True
             refusal = (
@@ -320,10 +331,14 @@ class VoicePipeline:
         stats.full_text = clean_spoken_sentence("".join(raw_parts))
         stats.total_ms = (time.perf_counter() - t0) * 1000
 
+        if not stats.cancelled and not outcome.refused and stats.full_text:
+            if is_refusal_answer(stats.full_text):
+                stats.refused = True
+
         if (
             self._faq_cache is not None
             and not stats.cancelled
-            and not outcome.refused
+            and not stats.refused
             and stats.full_text
             and not outcome.was_rewritten
             and not needs_rewrite(normalized_query, history, translate_indic=False)
